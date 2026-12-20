@@ -100,16 +100,14 @@ test("splitCommaPort: server,port with a port from 1 to 65535, nothing else", ()
   }
 });
 
-test("importConnectionUrl: one answer for the dialog and a paste in Host; an experimental engine's URL only with its flag", () => {
+test("importConnectionUrl: one answer for the dialog and a paste in Host; an experimental engine's URL only with its flag (SQL Server and MongoDB: always)", () => {
   const off = {};
   expect(importConnectionUrl("postgresql://me:pw@localhost/app", off)).toMatchObject({
     ok: { config: { kind: "postgres", host: "localhost" }, password: "pw" },
   });
+  // SQL Server is in every build (#334): its URLs are taken without any flag.
   for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
-    // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
-    expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
-    expect(importConnectionUrl(url, { redis: true, clickhouse: true })).toEqual({ error: strings.url.invalid });
-    expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
+    expect(importConnectionUrl(url, off)).toMatchObject({
       ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
     });
   }
@@ -121,7 +119,7 @@ test("importConnectionUrl: one answer for the dialog and a paste in Host; an exp
     ok: { config: { kind: "mongoDb", host: "cluster.example.com" }, password: "s3cret" },
   });
   for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
-    const answer = importConnectionUrl(url, { sqlserver: true });
+    const answer = importConnectionUrl(url, {});
     expect(answer, url).toEqual({ error: strings.url.invalid });
   }
   // What a paste in Host takes for a URL: any scheme://, with or without a space before.
@@ -658,7 +656,7 @@ test("a ClickHouse URL's parameters: sslmode, ssh and ssh-auth only; anything el
 
 test("importConnectionUrl: a ClickHouse URL only with its flag; nothing else becomes a ClickHouse connection", () => {
   const url = "clickhouse://analyst:s3cret@ch.example.com:8443/events";
-  for (const flags of [{}, { sqlserver: true, redis: true }]) {
+  for (const flags of [{}, { redis: true }]) {
     // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
     expect(importConnectionUrl(url, flags)).toEqual({ error: strings.url.invalid });
     expect(importConnectionUrl(`  CLICKHOUSE://ch.example.com`, flags)).toEqual({ error: strings.url.invalid });

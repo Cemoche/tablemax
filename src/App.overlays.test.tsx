@@ -54,7 +54,7 @@ const session: SessionSnapshot = {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ redis: false, clickhouse: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null, queryTabPending: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg]);

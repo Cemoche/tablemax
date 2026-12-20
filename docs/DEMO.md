@@ -29,7 +29,7 @@ SQL Server is not part of the default demo (it needs about 2 GB of RAM and an am
 `TABLEMAX_DEMO_SQLSERVER=1 pnpm demo:db` starts it with the test stack, seeds the database
 `shop` (`customers` and `orders` with identity keys and a foreign key, the view `paid_orders`,
 the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
-`Tablemax-test-1`, asked at each connect). It is still behind `TABLEMAX_EXPERIMENTAL=sqlserver`.
+`Tablemax-test-1`, asked at each connect).
 
 ## The tour
 

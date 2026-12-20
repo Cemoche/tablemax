@@ -29,8 +29,10 @@ the list below.
 
 ## Do not announce (hidden in the default build, as of 0.2.0-beta.1)
 
-- Redis, SQL Server and ClickHouse connections (experimental engines). MongoDB (read only)
-  is in the default build since #76.
+- Redis and ClickHouse connections (experimental engines). MongoDB (read only) is in the
+  default build since #76. SQL Server (step 1) is in it since #334: the version PR of the
+  next release announces it (read the limits in the README's SQL Server section first).
+- The SQL Server parts that are not wired: import, export, the account screens, structure editing.
 - ER diagrams.
 - Metrics boards.
 - The process list.

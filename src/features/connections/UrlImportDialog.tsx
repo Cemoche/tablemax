@@ -9,11 +9,6 @@ import { SecretInput } from "./SecretInput";
 
 interface Props {
   /**
-   * SQL Server URLs are taken (experimental flag on). Off, they are not a valid URL, as
-   * before the driver existed: nothing names it until the connection form offers it.
-   */
-  sqlserver?: boolean;
-  /**
    * `redis://` and `rediss://` URLs are taken (experimental flag on, #297). Off, they are
    * not a valid URL, as before the driver existed: nothing names Redis without its flag,
    * and a `unix:` URL keeps that answer too (its own message comes with Redis).
@@ -32,7 +27,6 @@ interface Props {
 export function UrlImportDialog({
   onResult,
   onCancel,
-  sqlserver = false,
   redis = false,
   clickhouse = false,
 }: Props) {
@@ -46,8 +40,8 @@ export function UrlImportDialog({
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     // The same answer as a URL pasted in the form's Host field (ConnectionForm).
-    return importConnectionUrl(text, { sqlserver, redis, clickhouse });
-  }, [text, sqlserver, redis, clickhouse]);
+    return importConnectionUrl(text, { redis, clickhouse });
+  }, [text, redis, clickhouse]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (

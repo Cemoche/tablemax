@@ -1914,13 +1914,13 @@ test("a ClickHouse workspace offers nothing without the clickhouse flag (restore
 });
 
 test("engine_offers: what the engines this build connects to offer, experimental ones by their flag, and open workspaces", () => {
-  const off = { sqlserver: false, redis: false, clickhouse: false };
+  const off = { redis: false, clickhouse: false };
   expect(engineOffers("sqlEditor", off, [])).toBe(true);
   expect(engineOffers("databaseSwitch", off, [])).toBe(true);
   // Off for every engine of this build: nothing offers it, flags or not.
   for (const cap of ["processes", "users", "boards"] as const) {
     expect(engineOffers(cap, off, []), cap).toBe(false);
-    expect(engineOffers(cap, { sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
+    expect(engineOffers(cap, { redis: true, clickhouse: true }, []), cap).toBe(false);
   }
   // MongoDB is in every build (#76); the experimental engines count only with their flag.
   expect(engineOffers("documents", off, [])).toBe(true);

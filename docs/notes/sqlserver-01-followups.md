@@ -73,5 +73,5 @@ truth for each line, this list says why it matters for step 1 and what the user 
 
 - The README says import and export are not wired: a check of the Export menu on a SQL Server
   table (manual check section 11) tells whether the menu hides or answers an error.
-- `scripts/test-dbs.sh env` prints `TABLEMAX_EXPERIMENTAL=redis,sqlserver,clickhouse`: it loses
-  `sqlserver` with the flag (Task 14, second pull request).
+- Nothing else: `scripts/test-dbs.sh env` lost `sqlserver` from `TABLEMAX_EXPERIMENTAL` with the
+  flag (the draft pull request of Task 14).

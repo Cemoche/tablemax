@@ -10,8 +10,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `AnySession` of one family, and `capabilities(kind)` (`Capabilities`) tells the frontend
   what to offer (MongoDB: `documents` only, every write and SQL capability off). A SQL entry
   point of the manager reaches a session through `.sql()` and refuses the other families
-  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server, ClickHouse), each
-  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
+  (`Invalid`). `flags.rs`: the experimental engines (Redis, ClickHouse), each
+  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76, nor SQL Server
+  since #334 (no `AppFlags.sqlserver`, no flag check in `connect_with` or `check_config`).
   `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite; `sqlite/structure.rs`: its
@@ -21,6 +22,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `ROLLBACK` or a settings restore refused as cancelled by a late cancel is sent again for
   up to `INTERRUPTED_BOUND`, then the caller closes the connection; MySQL / MariaDB grid
   commits, imports and structure commits also stop their `KILL QUERY`s before it, #815);
+  `sqlserver/` (SQL Server 2012+, in every build since #334; `tiberius-ng` 0.13.2, vendored,
+  with `default-features = false, features = ["tds73", "rustls-no-provider"]`: the TLS
+  provider is `ring`, installed by `tls::install_crypto_provider()` before each connection,
+  and `grep -c aws-lc Cargo.lock` stays `0`; `connect.rs` route, TLS modes, 15 s bound and
+  version gate, `guard.rs` the stream until the login is trusted, `conn.rs` the session and
+  its cancel by attention, `exec.rs` batches and result sets, `value.rs` values, `browse.rs` /
+  `meta.rs` / `ddl.rs` catalog, structure and DDL, `apply.rs` guarded row edits, `errors.rs`;
+  the stream always comes from `ConnectParams::route()`: the driver never dials or listens),
   `mongo/` (official `mongodb` crate,
   read only, in every build: no write API is called, checked by source-scan tests in
   `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:

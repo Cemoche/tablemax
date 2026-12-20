@@ -686,9 +686,8 @@ MongoDB is read only in this version, so the confirmations of safe mode do not a
 ## SQL Server
 
 TableMax reads and edits SQL Server 2012 and newer (checked on 2022; Azure SQL Database
-connects too, with the catalog queries kept compatible). **Experimental until the manual
-check of `docs/notes/sqlserver-01-manual-check.md` is done:** start TableMax with
-`TABLEMAX_EXPERIMENTAL=sqlserver` to see it.
+connects too, with the catalog queries kept compatible). It is in every build, like MongoDB: no
+flag. The manual check of the release is `docs/notes/sqlserver-01-manual-check.md`.
 
 **Connecting.** Login with a SQL Server user name and password (the password lives in the
 keyring or is asked). Host takes the server name alone and Port its port (1433); named

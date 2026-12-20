@@ -69,10 +69,7 @@ async fn workspace(url: &str, env: EnvTag) -> (tempfile::TempDir, Arc<SessionMan
                 app: dir.path().join("known_hosts"),
             },
         )
-        .with_flags(AppFlags {
-            sqlserver: true,
-            ..AppFlags::default()
-        }),
+        .with_flags(AppFlags::default()),
     );
     let cfg = ConnectionConfig {
         id: String::new(),

@@ -640,8 +640,7 @@ export function engineOffers(
   flags: AppFlags,
   workspaces: readonly Pick<Workspace, "capabilities" | "dialect" | "kind">[],
 ): boolean {
-  const dialects: Dialect[] = ["postgres", "mySql", "sqlite"];
-  if (flags.sqlserver) dialects.push("sqlServer");
+  const dialects: Dialect[] = ["postgres", "mySql", "sqlite", "sqlServer"];
   if (flags.clickhouse) dialects.push("clickHouse");
   return (
     dialects.some((d) => sqlCapabilities(d)[cap]) ||

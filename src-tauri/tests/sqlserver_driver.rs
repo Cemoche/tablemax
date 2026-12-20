@@ -152,11 +152,9 @@ async fn connects_and_reports_version() {
         assert!(!s.is_lost());
         s.close().await.unwrap();
         assert!(s.is_lost());
-        // Through the driver's entry point, with the experimental flag.
-        let flags = tablemax_lib::flags::AppFlags {
-            sqlserver: true,
-            ..Default::default()
-        };
+        // Through the driver's entry point, with every experimental flag off (#334):
+        // `sql_server_connects_without_flag`.
+        let flags = tablemax_lib::flags::AppFlags::default();
         let any = driver::connect_with(&mssql_params(url, ssl(SslMode::Require, None)), flags)
             .await
             .unwrap();

@@ -1,7 +1,8 @@
 # SQL Server step 1 — manual check (for a human)
 
 Plan: `docs/superpowers/plans/2026-12-08-tablemax-sqlserver-01.md` (Task 14, #334). The pull
-request that removes the experimental flag stays a draft until this list is done.
+request that removes the experimental flag stays a draft until this list is done. Run the
+window on that PR's branch (the check "visible without flag" needs it).
 
 **Nothing in this file has been checked on a real window yet.** Tick the boxes as you go, note
 what you saw, attach a screenshot where a line says "shot". The column "Automated" names the
@@ -13,13 +14,13 @@ ones (`Tablemax-test-1` for SQL Server).
 
 ```bash
 TABLEMAX_TEST_SQLSERVER=1 bash scripts/test-dbs.sh up   # SQL Server 2022 on 127.0.0.1:14331 + the test sshd on 2222 (about 2 GB of RAM)
-TABLEMAX_EXPERIMENTAL=sqlserver pnpm tauri dev          # once, then close the window (creates app.db)
+pnpm tauri dev                                          # once, then close the window (creates app.db)
 TABLEMAX_DEMO_SQLSERVER=1 pnpm demo:db                  # seeds the database `shop` and adds "Demo · SQL Server"
-TABLEMAX_EXPERIMENTAL=sqlserver pnpm tauri dev
+pnpm tauri dev
 ```
 
-(After the flag is removed in the second pull request, run the same without
-`TABLEMAX_EXPERIMENTAL`.) Check the seed first: `docker exec tablemax-test-mssql-1
+Run it on a build WITHOUT `TABLEMAX_EXPERIMENTAL` (SQL Server has no flag since the draft pull
+request that this check gates). Check the seed first: `docker exec tablemax-test-mssql-1
 /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Tablemax-test-1 -d shop -h -1 -Q "SET
 NOCOUNT ON; SELECT COUNT(*) FROM sys.tables; SELECT COUNT(*) FROM sys.views"` prints `2` then `1`.
 `customers` has 500 rows, `orders` 2000; the procedure is `dbo.orders_of`.
@@ -30,8 +31,8 @@ NOCOUNT ON; SELECT COUNT(*) FROM sys.tables; SELECT COUNT(*) FROM sys.views"` pr
 
 | | Step | Expected | Automated |
 |---|---|---|---|
-| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL`, `Ctrl+N`, open the Driver list | SQL Server is not listed (before the flag removal only) | `sql_server_hidden_without_flag` |
-| [ ] | Start with `TABLEMAX_EXPERIMENTAL=sqlserver` | SQL Server is listed; its tile is drawn like the others; the form shows Host, Port (1433), User, Password, Database | ConnectionForm tests |
+| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL`, `Ctrl+N`, open the Driver list | SQL Server is listed after SQLite; its tile is drawn like the others; choosing it shows Host, Port (1433), User, Password, Database | `sql_server_visible_without_flag` (App, ConnectionForm), `sql_server_connects_without_flag` (Rust) |
+| [ ] | Start with `TABLEMAX_EXPERIMENTAL=sqlserver` (an old habit) | Nothing changes: the name is not read any more | `sqlserver_is_not_a_flag` |
 | [ ] | Form, Host `srv\INST`, then `tcp:srv`, then `(local)`, then `srv,1433` | Named instance, protocol prefix and alias show a fixed message under Host; the comma form splits into Host and Port | `ConnectionForm.test.tsx` (Task 7) |
 
 ## 2. Direct connection, the four TLS modes
