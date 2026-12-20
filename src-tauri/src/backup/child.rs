@@ -593,6 +593,42 @@ impl fmt::Debug for TreeKiller {
     }
 }
 
+/// The tool as the relay of a backup through SSH sees it (#316): see [`Running::probe`].
+#[derive(Clone)]
+pub struct ToolProbe {
+    pid: u32,
+    tree: Arc<std::sync::Mutex<Tree>>,
+}
+
+impl fmt::Debug for ToolProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolProbe").field("pid", &self.pid).finish_non_exhaustive()
+    }
+}
+
+impl crate::relay::ToolProcess for ToolProbe {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn reaped(&self) -> bool {
+        lock_tree(&self.tree).reaped
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let tree = lock_tree(&self.tree);
+            !tree.reaped && tree.job.contains(pid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+}
+
 fn spawn_error(program: &Path, e: std::io::Error) -> AppError {
     AppError::new(ErrorKind::Io, format!("cannot start {}: {e}", program.display()))
 }
@@ -675,6 +711,26 @@ impl JobObject {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(job)
+        }
+    }
+
+    /// Whether process `pid` is in this job (the tool, or a process it started: a shim's
+    /// real tool). Only the app assigns processes to the job. False when it cannot be told.
+    fn contains(&self, pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a process handle opened here for a query and closed once; the job handle
+        // is open until `Drop`; `inside` is a BOOL the call writes.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let mut inside = 0;
+            let ok = IsProcessInJob(process, self.0, &mut inside);
+            CloseHandle(process);
+            ok != 0 && inside != 0
         }
     }
 
@@ -785,6 +841,16 @@ impl Running {
 
     pub fn id(&self) -> Option<u32> {
         lock_tree(&self.tree).pid
+    }
+
+    /// What the SSH relay of the job asks about the tool (`relay::ToolProcess`): its pid,
+    /// whether it was reaped (read under the tree's lock, where [`Running::wait`] reaps it),
+    /// and on Windows whether a process is in its job object. `None` once it has no pid.
+    pub fn probe(&self) -> Option<ToolProbe> {
+        Some(ToolProbe {
+            pid: self.id()?,
+            tree: self.tree.clone(),
+        })
     }
 
     /// A synchronous kill of the tool's tree (see [`TreeKiller`]).

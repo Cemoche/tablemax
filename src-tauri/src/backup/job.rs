@@ -42,9 +42,32 @@
 //! `<run dir>/backup-<16 hex>.cred` (0600 in a 0700 folder) exists from before the tool starts
 //! until the tool exited (or the job failed, was cancelled or panicked).
 //!
-//! Through SSH (Task 8) and SQLite (Task 9) are refused here until those tasks land.
+//! Through SSH (Task 8, #316): the tool cannot be given the app's SSH channel, so it dials a
+//! loopback relay opened for this one job (`relay::ToolRelay`), right before the tool starts
+//! and once the password and the tunnel were obtained. The relay accepts nothing until the
+//! tool's pid is known, then forwards only connections whose other end the TOOL's process
+//! holds (`peer::is_process`), to the workspace's server through its tunnel (revived if it
+//! died, `SessionManager::backup_route`), and is dropped as soon as the tool has exited:
+//! its listener and connections end then. TLS stays end to end (the tool's own); the TLS
+//! refusals through the relay are `args`' (checked first, with a placeholder relay). When
+//! the tool fails, what the relay knows comes first in the error (server unreachable from
+//! the SSH server, the tool's sockets unreadable, only other processes' connections).
+//!
+//! What a local process can do while such a job runs (the port is open for the whole dump,
+//! where a MySQL `OneShot` is open for at most `relay::CONNECT_TIMEOUT`): connect to the
+//! port, which costs the relay a look at the tool's descriptors and gets the connection
+//! dropped unread (another user's process, or this app's own, never passes); keep the
+//! accept queue full to slow the tool down. A process of the SAME user can debug the tool
+//! (or read its password file): it is not kept out, as it is not of any other part of the
+//! app. The tool is reaped by `Running::wait` (its pid released) before the relay is
+//! dropped, stderr being drained up to 2 s in between: a connection is forwarded only when
+//! the tool was not reaped after its socket was found, so a process that gets the pid then
+//! is refused.
+//!
+//! SQLite (Task 9) is refused here until that task lands.
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -59,6 +82,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{BackupTarget, SessionManager};
+use crate::relay::ToolRelay;
 use crate::transfer::file::PartFile;
 use crate::transfer::jobs::{Job, JobGuard, JobKind};
 use crate::transfer::{EventSink, PROGRESS_EVERY, TransferEvent, TransferStart};
@@ -67,8 +91,6 @@ use crate::transfer::{EventSink, PROGRESS_EVERY, TransferEvent, TransferStart};
 pub const STOPPED_UNEXPECTEDLY: &str = "the backup stopped unexpectedly";
 /// SQLite backups come with Task 9.
 pub const SQLITE_NOT_YET: &str = "backing up a SQLite database is not available yet";
-/// Backups through the SSH tunnel come with Task 8.
-pub const SSH_NOT_YET: &str = "backing up through an SSH tunnel is not available yet";
 /// The step before the tool printed anything.
 pub const STEP_STARTING: &str = "Starting";
 /// The step of the gzip phase.
@@ -111,16 +133,14 @@ pub fn missing_error(m: &MissingTool) -> AppError {
     )
 }
 
-/// Where the tool connects. Direct connection only here; the SSH route is Task 8's.
-fn endpoint(target: &BackupTarget) -> AppResult<Endpoint> {
-    if target.through_ssh {
-        return Err(invalid(SSH_NOT_YET));
-    }
-    Ok(Endpoint {
+/// Where the tool connects: the saved host and port, or through SSH the relay at `relay`
+/// (the checks before the relay is opened pass `preview::PREVIEW_RELAY`, port 0).
+fn endpoint(target: &BackupTarget, relay: SocketAddr) -> Endpoint {
+    Endpoint {
         host: target.endpoint_host.clone(),
         port: target.endpoint_port,
-        relay: None,
-    })
+        relay: target.through_ssh.then_some(relay),
+    }
 }
 
 fn build_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
@@ -159,21 +179,21 @@ pub async fn start(
     let Some(server) = reached.server.clone() else {
         return Err(invalid(SQLITE_NOT_YET));
     };
-    let endpoint = endpoint(&reached)?;
+    let planned = endpoint(&reached, preview::PREVIEW_RELAY);
     let found = backup.tools_or_scan().await?;
     let picked = match tools::choose(&server, &found, req.tool_id.as_deref())? {
         Choice::Missing(m) => return Err(missing_error(&m)),
         picked => picked,
     };
     let database = reached.config.database.clone().unwrap_or_default();
-    let args_for = |tool: &DumpTool, secret_file: &Path, output: &Path| -> AppResult<Vec<OsString>> {
+    let args_for = |tool: &DumpTool, endpoint: &Endpoint, secret_file: &Path, output: &Path| -> AppResult<Vec<OsString>> {
         let tool_version = tools::tool_version(tool).ok_or_else(|| invalid(TOOL_NOT_USABLE))?;
         build_args(&ArgsInput {
             tool: tool.kind,
             tool_flavor: tool.flavor,
             tool_version,
             server: &server,
-            endpoint: &endpoint,
+            endpoint,
             user: &reached.config.user,
             database: &database,
             ssl: PinnedTls::new(&reached.config.ssl, reached.tls),
@@ -190,14 +210,13 @@ pub async fn start(
         &found,
         picked,
         req.tool_id.is_some(),
-        |t: &DumpTool| args_for(t, Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER)),
+        |t: &DumpTool| args_for(t, &planned, Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER)),
     )?;
     // Exactly the tool the preview before the dialog showed: one that vanished or changed
     // since (a rescan, a folder removed) is refused rather than replaced.
     if tool.id != shown_tool {
         return Err(invalid(TOOL_CHANGED));
     }
-    let input = |secret_file: &Path, output: &Path| args_for(&tool, secret_file, output);
 
     // The keyring is read here, right before the run; the string is wiped once written.
     let password = mgr.backup_password(workspace_id).await?.map(Zeroizing::new);
@@ -215,7 +234,16 @@ pub async fn start(
         })
         .await??
     };
-    let argv = output_by_handle(input(secret.path(), part.path())?, tool.kind, part.path())?;
+    // Through SSH: the tunnel (revived with the held secret or the keyring when it died),
+    // then the job's relay, bound now and serving once the tool is started.
+    let relay = if reached.through_ssh {
+        let route = mgr.backup_route(workspace_id).await?;
+        Some(ToolRelay::open(&route).await?)
+    } else {
+        None
+    };
+    let endpoint = endpoint(&reached, relay.as_ref().map_or(preview::PREVIEW_RELAY, ToolRelay::local_addr));
+    let argv = output_by_handle(args_for(&tool, &endpoint, secret.path(), part.path())?, tool.kind, part.path())?;
     let program = PathBuf::from(&tool.path);
     let tool_dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let spec = ChildSpec {
@@ -239,6 +267,7 @@ pub async fn start(
         scrub,
         tool: tool.kind,
         gzip: req.gzip,
+        relay,
     };
     tokio::spawn(run_job(job, run, warnings, sink));
     Ok(started)
@@ -274,6 +303,8 @@ struct Run {
     scrub: Scrubber,
     tool: ToolKind,
     gzip: bool,
+    /// Through SSH: the job's relay, dropped once the tool has exited.
+    relay: Option<ToolRelay>,
 }
 
 /// Holds the job's guard and sends its one final event: [`Self::send`], or `failed`
@@ -376,6 +407,7 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
         scrub,
         tool,
         gzip,
+        mut relay,
     } = run;
     if job.is_cancelled() {
         return Err(cancelled());
@@ -390,6 +422,15 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
             .map_err(|e| AppError::new(ErrorKind::Io, format!("could not write the file: {e}")))?;
         Running::spawn_to(&spec, std::process::Stdio::from(stdout))?
     };
+    if let Some(relay) = relay.as_mut() {
+        // Its pid names it only until `wait` below reaps it (on its first poll after the
+        // exit, before stderr is drained and the relay dropped): the relay checks `reaped`
+        // after each positive peer check (`relay::ToolProcess`).
+        let probe = running
+            .probe()
+            .ok_or_else(|| AppError::new(ErrorKind::Io, "the backup tool has no process id"))?;
+        relay.serve(Arc::new(probe));
+    }
     let killer = running.killer();
     job.set_canceller(killer.clone());
     // App exit kills it synchronously (no runtime is left to run the canceller then).
@@ -423,15 +464,17 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
             }
         }
     };
-    // The tool is gone: so is its password file.
+    // The tool is gone: so are its password file and its relay.
     drop(secret);
+    let relay_failure = relay.as_ref().and_then(ToolRelay::failure);
+    drop(relay);
     let exit = exit?;
     *log = exit.log;
     if job.is_cancelled() || exit.killed {
         return Err(cancelled());
     }
     if !exit.success {
-        return Err(classify(tool, log));
+        return Err(relay_failure.unwrap_or_else(|| classify(tool, log)));
     }
     let done = if gzip {
         compress(job, part, sink).await?
@@ -961,7 +1004,16 @@ exit 9
             .await
             .unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SQLITE_NOT_YET));
-        let mut ssh = pg_cfg();
+        // Through SSH, a check the tool cannot make through the relay (MySQL `VerifyFull`):
+        // refused before the keyring, the tunnel, the relay or any process.
+        my_tool(&fx).await;
+        let mut ssh = my_cfg();
+        ssh.ssl = crate::driver::tls::SslConfig {
+            mode: crate::driver::tls::SslMode::VerifyFull,
+            ca_file: Some("/data/ca.pem".into()),
+            ..Default::default()
+        };
+        ssh.password_mode = PasswordMode::Keyring;
         ssh.ssh = Some(crate::store::SshSettings {
             host: "bastion.example.test".into(),
             port: None,
@@ -970,11 +1022,12 @@ exit 9
             key_file: None,
             secret_mode: PasswordMode::None,
         });
-        insert(&fx, "ssh", ssh, "16.4", TlsState::Off);
+        insert(&fx, "ssh", ssh, "8.0.36", TlsState::Verified);
         let e = start(&fx.mgr, &fx.state, "ssh", request(BackupFormat::Plain), "", dir.join("a.sql"), sink)
             .await
             .unwrap_err();
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SSH_NOT_YET));
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        assert!(e.message.contains("through the SSH tunnel"), "{}", e.message);
         assert!(files(&dir).is_empty());
         assert_eq!(fx.secrets.gets.load(Ordering::SeqCst), 0);
     }
