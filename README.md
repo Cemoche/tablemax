@@ -219,7 +219,9 @@ through the dialog.
 new as the build machine's (an AppImage built on Ubuntu 26.04 needs glibc 2.43 and fails on
 24.04 with ``version `GLIBC_2.43' not found``). Build on the oldest distribution you want to
 support. Check a build with `bash scripts/release-smoke.sh glibc 2.35 <package>…`,
-`… deb <file.deb>` (clean `ubuntu:24.04` container) and `… appimage <file.AppImage>` (Xvfb).
+`… deb <file.deb>` (clean `ubuntu:24.04` container), `… appimage <file.AppImage>` (Xvfb,
+extract-and-run) and `… appimage-fuse <file.AppImage>` (the real FUSE mount, as users start it).
+Building the AppImage needs `libfuse2t64` (`libfuse2` before Ubuntu 24.04) on the build host.
 
 On its own, the AppImage step downloads its tools (linuxdeploy, its AppImage plugin, AppRun,
 the AppImage runtime) from moving GitHub releases, unchecked. The release build pins them

@@ -14,6 +14,10 @@
 #       container (default ubuntu:24.04) holding only the desktop libraries an AppImage
 #       expects from the host, and checks it is still running after <seconds> (default 15)
 #       (needs docker)
+#   bash scripts/release-smoke.sh appimage-fuse <file.AppImage> [seconds] [image]
+#       the same without APPIMAGE_EXTRACT_AND_RUN, the way users start it: the AppImage
+#       mounts itself through fusermount3 (container with fuse3, /dev/fuse and SYS_ADMIN),
+#       and the mount must be seen while it runs (needs docker)
 set -euo pipefail
 
 # What every Linux desktop provides and AppImages leave to the host by convention
@@ -147,11 +151,66 @@ cmd_appimage_here() {
   fi
 }
 
+cmd_appimage_fuse() {
+  local file="$1" seconds="${2:-15}" image="${3:-ubuntu:24.04}"
+  [[ -f "$file" ]] || die "no such file: $file"
+  local dir name script libs
+  dir="$(cd "$(dirname "$file")" && pwd)"; name="$(basename "$file")"
+  script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  libs="${DESKTOP_LIBS//$'\n'/ }"
+  docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
+    -v "$dir:/pkg:ro" -v "$script:/smoke.sh:ro" -v "$(dirname "$script"):/scripts:ro" "$image" bash -euo pipefail -c "
+    export DEBIAN_FRONTEND=noninteractive
+    APT_INSTALL_SUDO= APT_GUARD_SUDO= bash /scripts/ci-apt-install.sh fuse3 xvfb xauth $libs >/dev/null
+    cp '/pkg/$name' /tmp/app.AppImage
+    bash /smoke.sh appimage-fuse-here /tmp/app.AppImage '$seconds' '$image'
+  "
+}
+
+# Inside the container: start the AppImage under Xvfb WITHOUT extract-and-run, and expect it
+# running with its squashfs mounted through FUSE, then still running at the end.
+# SMOKE_XVFB: the command that wraps it (default `xvfb-run -a`; the script's tests use `env`).
+cmd_appimage_fuse_here() {
+  local file="$1" seconds="${2:-15}" image="${3:-this machine}"
+  [[ "$seconds" =~ ^[0-9]+$ && "$seconds" -ge 2 ]] || die "appimage-fuse: seconds must be a number of 2 or more"
+  chmod +x "$file"
+  local abs home log pid rc=0 wrapper
+  abs="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
+  home="$(mktemp -d)"; log="$home/app.log"
+  read -r -a wrapper <<<"${SMOKE_XVFB:-xvfb-run -a}"
+  HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_CONFIG_HOME="$home/.config" \
+    GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+    env -u APPIMAGE_EXTRACT_AND_RUN "${wrapper[@]}" timeout "$seconds" "$abs" >"$log" 2>&1 &
+  pid=$!
+  sleep "$((seconds / 2))"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" || rc=$?
+    echo "FAIL AppImage exited with $rc before ${seconds}s without extract-and-run on $image; its output:"
+    tail -50 "$log"; rm -rf "$home"; return 1
+  fi
+  # The type 2 runtime mounts its image under /tmp/.mount_<random>.
+  if ! grep -q ' /tmp/\.mount_[^ ]* fuse' /proc/mounts; then
+    echo "FAIL AppImage runs but nothing is mounted through FUSE (/tmp/.mount_*) on $image; its output:"
+    tail -50 "$log"; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+    rm -rf "$home"; return 1
+  fi
+  wait "$pid" || rc=$?
+  if [[ $rc -eq 124 ]]; then
+    echo "ok   AppImage mounted through FUSE and still running after ${seconds}s under Xvfb on $image"
+    rm -rf "$home"
+  else
+    echo "FAIL AppImage exited with $rc before ${seconds}s on $image; its output:"
+    tail -50 "$log"; rm -rf "$home"; return 1
+  fi
+}
+
 case "${1:-}" in
   glibc) shift; [[ $# -ge 2 ]] || die "usage: glibc <max> <package>..."; cmd_glibc "$@" ;;
   licence) shift; cmd_licence "$@" ;;
   deb) shift; [[ $# -ge 1 ]] || die "usage: deb <file.deb> [image]"; cmd_deb "$@" ;;
   appimage) shift; [[ $# -ge 1 ]] || die "usage: appimage <file.AppImage> [seconds] [image]"; cmd_appimage "$@" ;;
+  appimage-fuse) shift; [[ $# -ge 1 ]] || die "usage: appimage-fuse <file.AppImage> [seconds] [image]"; cmd_appimage_fuse "$@" ;;
+  appimage-fuse-here) shift; cmd_appimage_fuse_here "$@" ;;
   appimage-here) shift; cmd_appimage_here "$@" ;;
-  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac
