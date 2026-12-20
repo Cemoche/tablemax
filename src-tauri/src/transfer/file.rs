@@ -475,7 +475,7 @@ fn reserve_part(target: &Path, how: Option<Finish>, job: &Job) -> AppResult<Part
 
 /// The name still is the file of `file`: a regular file, not a link, same device and inode.
 #[cfg(unix)]
-fn same_file(path: &Path, file: &File) -> AppResult<()> {
+pub(crate) fn same_file(path: &Path, file: &File) -> AppResult<()> {
     use std::os::unix::fs::MetadataExt;
     let swapped = || AppError::new(ErrorKind::Io, "could not save the file: its part file was replaced meanwhile");
     let named = fs::symlink_metadata(path).map_err(|_| swapped())?;
@@ -503,7 +503,7 @@ fn file_id(file: &File) -> Option<(u32, u64)> {
 /// The name still is the file of `file`: not a link (the name is opened as itself, never
 /// followed), same volume and file index.
 #[cfg(windows)]
-fn same_file(path: &Path, file: &File) -> AppResult<()> {
+pub(crate) fn same_file(path: &Path, file: &File) -> AppResult<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -527,7 +527,7 @@ fn same_file(path: &Path, file: &File) -> AppResult<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn same_file(path: &Path, _file: &File) -> AppResult<()> {
+pub(crate) fn same_file(path: &Path, _file: &File) -> AppResult<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => Ok(()),
         _ => Err(AppError::new(ErrorKind::Io, "could not save the file: its part file was replaced meanwhile")),

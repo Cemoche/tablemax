@@ -47,6 +47,10 @@ on:
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/build.rs"
+      # Files next to the user's (part files held without delete sharing on Windows,
+      # dev/ino vs volume/index checks), child processes and private folders of backups.
+      - "src-tauri/src/backup/**"
+      - "src-tauri/src/transfer/**"
       # The integration tests rust-tests-windows runs, and their fixtures.
       - "src-tauri/tests/sqlite_driver.rs"
       - "src-tauri/tests/persistence.rs"
