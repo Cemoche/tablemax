@@ -20,7 +20,8 @@
 //! one) can take its place before the tool opens it.
 //! At app exit `Transfers::shutdown` kills the tool synchronously (`child::TreeKiller`), as
 //! macOS would otherwise leave it running. A crash of the app (not a quit) leaves the hidden,
-//! owner-only `.<name>.<tag>.tablemax-part` next to the target; nothing sweeps it yet (#984).
+//! owner-only `.<name>.<tag>.tablemax-part` next to the target, until the next start sweeps
+//! it (`transfer::ledger`, #984).
 //!
 //! The task starts the tool (`child::Running::spawn`, from the async task: never from
 //! `spawn_blocking`, whose short-lived threads would fire Linux's per-thread

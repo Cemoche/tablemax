@@ -182,7 +182,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `mod.rs` (`TransferEvent`, `TransferStart`, `EventSink`), `jobs.rs` (`Transfers`: jobs per
   workspace, at most `MAX_JOBS_PER_WORKSPACE`, cancel re-sent like `changes_cancel`,
   `shutdown` at app exit, picked files behind an opaque id for `PICK_TTL`; `Throttle` for
-  progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
+  progress; `PartPaths`: a job's part files, removed at exit, each recorded while it exists in
+  `ledger.rs`'s `PartLedger`, `<app data>/parts/`, whose `sweep` at start removes the parts of
+  instances that are gone, only a recorded regular file of the user still with the recorded
+  identity, never by pattern, #984), `file.rs` (`FileSink`:
   hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
   otherwise so a file created meanwhile is kept; `commit` gives up after `COMMIT_TIMEOUT` on
