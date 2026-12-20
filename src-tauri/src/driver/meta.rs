@@ -157,10 +157,12 @@ pub struct TableInfo {
     /// read with the rest of the metadata: a table tab binds it to its pending row changes,
     /// and the commit reads it again inside its transaction (`Session::apply_guarded`) and
     /// writes nothing when it differs. PostgreSQL: `pg_class.oid` and the column list
-    /// (#945); MySQL / MariaDB: `CREATE_TIME` and the column list; SQLite: the schema cookie of the table's database
+    /// (#945); MySQL / MariaDB: `CREATE_TIME` and the column list; SQLite: the schema cookie of the table's database;
+    /// ClickHouse (read only in the grid: nothing commits on it yet): the table's UUID and
+    /// its column list (`clickhouse::meta::identity_of`)
     /// (see each driver's `identity` for what it does not see), after the server identity of
     /// the session that read it (`dml::bind_server`, #790). `None` on engines whose grid has
-    /// no commit.
+    /// no commit and no identity.
     #[serde(default)]
     pub identity: Option<String>,
 }
