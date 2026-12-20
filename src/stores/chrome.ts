@@ -4,6 +4,9 @@ import { persistedWidth } from "../lib/persistedWidth";
 import { useSyncRef } from "../lib/useSyncRef";
 
 /** What a toolbar button asks the command palette to show. */
+/** A section of the settings dialog that another screen can ask for. */
+export type SettingsSectionRequest = "backupTools";
+
 export interface PaletteRequest {
   kind: "all" | "database";
   /** Bumped per request, so the same kind twice opens twice. */
@@ -93,7 +96,9 @@ interface ChromeState {
   setFullscreen: (fullscreen: boolean) => void;
   /** Requests to open the settings dialog (the sidebar's gear; App owns the dialog). */
   settingsRequest: number;
-  requestSettings: () => void;
+  /** The section the last request asked for (null: the dialog's first one). */
+  settingsSection: SettingsSectionRequest | null;
+  requestSettings: (section?: SettingsSectionRequest) => void;
   /**
    * Requests to open the Process List of the workspace on screen (the palette's action;
    * WorkspaceView owns the dialog and decides whether its connection has one).
@@ -191,7 +196,9 @@ export const useChrome = create<ChromeState>((set, get) => ({
   fullscreen: false,
   setFullscreen: (fullscreen) => set({ fullscreen }),
   settingsRequest: 0,
-  requestSettings: () => set((s) => ({ settingsRequest: s.settingsRequest + 1 })),
+  settingsSection: null,
+  requestSettings: (section) =>
+    set((s) => ({ settingsRequest: s.settingsRequest + 1, settingsSection: section ?? null })),
   processListRequest: 0,
   requestProcessList: () => set((s) => ({ processListRequest: s.processListRequest + 1 })),
   processListHost: null,

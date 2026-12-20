@@ -10,6 +10,17 @@ const cutNote = (cutAt: number | null) =>
   cutAt === null ? "" : ` (cut: ${cutAt.toLocaleString("en-US")} rows at most per statement)`;
 
 /** Longest table name a question prints; the rest is cut (a name is data, of any length). */
+/** How to install the dump tools: the backup window and Settings → Backup Tools show the same lines. */
+const dumpToolInstall = {
+  label: "How to install the dump tools",
+  lines: [
+    { system: "Debian / Ubuntu", how: "sudo apt install postgresql-client, default-mysql-client or mariadb-client" },
+    { system: "Fedora", how: "sudo dnf install postgresql, community-mysql or mariadb" },
+    { system: "macOS (Homebrew)", how: "brew install libpq, mysql-client or mariadb (keg-only: add its bin folder)" },
+    { system: "Windows", how: "the official PostgreSQL, MySQL or MariaDB installer, then add its bin folder" },
+  ],
+};
+
 const NAME_MAX = 60;
 /** Direction controls, which a name must not smuggle into a sentence (they reorder what follows). */
 const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -3429,13 +3440,8 @@ export const strings = {
     warnings: "Warnings",
     missing: (tool: string, min: string, server: string) =>
       `No usable ${tool} found. The server runs ${server}: install ${tool} ${min} or later, or add the folder that holds it in Settings, Backup Tools.`,
-    installLabel: "How to install the dump tools",
-    install: [
-      { system: "Debian / Ubuntu", how: "sudo apt install postgresql-client, default-mysql-client or mariadb-client" },
-      { system: "Fedora", how: "sudo dnf install postgresql, community-mysql or mariadb" },
-      { system: "macOS (Homebrew)", how: "brew install libpq, mysql-client or mariadb" },
-      { system: "Windows", how: "the official PostgreSQL, MySQL or MariaDB installer" },
-    ],
+    installLabel: dumpToolInstall.label,
+    install: dumpToolInstall.lines,
     openSettings: "Open Settings…",
     content: "Content",
     contents: { full: "Structure and data", schemaOnly: "Structure only", dataOnly: "Data only" },
@@ -3507,14 +3513,9 @@ export const strings = {
     tooOld: (min: number) => `Not used: pg_dump ${min} or later is needed`,
     emptyTitle: "No dump tool found",
     emptyHint: "Install your database's client tools, then Rescan; or add the folder that holds them.",
-    installLabel: "How to install the dump tools",
-    /** One line per system: the system, then what to install. */
-    install: [
-      { system: "Debian / Ubuntu", how: "sudo apt install postgresql-client, default-mysql-client or mariadb-client" },
-      { system: "Fedora", how: "sudo dnf install postgresql, community-mysql or mariadb" },
-      { system: "macOS (Homebrew)", how: "brew install libpq, mysql-client or mariadb (keg-only: add its bin folder)" },
-      { system: "Windows", how: "the official PostgreSQL, MySQL or MariaDB installer, then add its bin folder" },
-    ],
+    installLabel: dumpToolInstall.label,
+    /** One line per system: the system, then what to install (shared with the backup window). */
+    install: dumpToolInstall.lines,
     foldersTitle: "Added folders",
     foldersLabel: "Added folders",
     foldersHint: "Searched first, before the PATH and the usual install places.",
