@@ -216,6 +216,15 @@ function App() {
       },
       canLower: lowersSsl,
       provideCa: (cfg) => showForm(cfg, true),
+      // "No password" in the password prompt (#608): the saved connection takes the None
+      // password mode through the ordinary save (the user's explicit choice; nothing is
+      // stored), then it connects without one, and never asks again.
+      noPassword: async (s, cfg) => {
+        const current = useConnections.getState().items.find((c) => c.id === cfg.id) ?? cfg;
+        const saved = await useConnections.getState().save({ ...current, passwordMode: "none" }, null, s.sshSecret);
+        if (!formDirty.current) setForm((f) => (f && f.connection?.id === saved.id ? { ...f, connection: saved } : f));
+        return saved;
+      },
     },
   );
 

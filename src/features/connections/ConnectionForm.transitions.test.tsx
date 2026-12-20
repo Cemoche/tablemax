@@ -182,6 +182,25 @@ describe("rule 2: one secrets rule for Test, Save and Connect", () => {
     expect(vi.mocked(ipc.connectionSave).mock.calls[0][1]).toBe("tablemax");
   });
 
+  test("an account without a password: No password in the prompt sets Password storage to None and tests without one (#608)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValueOnce(required).mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    change(strings.form.name, "New");
+    await user.click(button(strings.form.test));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.noPassword }));
+    await waitFor(() => expect(status()).toBe(strings.form.testOk("16.4")));
+    const [config, password] = vi.mocked(ipc.connectionTest).mock.calls[1];
+    expect(config.passwordMode).toBe("none");
+    expect(password).toBeNull();
+    expect(field(strings.form.passwordMode).value).toBe("none");
+    // Saved so: the next Connect asks nothing.
+    await user.click(button(strings.form.save));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].passwordMode).toBe("none");
+  });
+
   test("a typed password is sent as typed: no prompt", async () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionTest).mockResolvedValueOnce("16.4");

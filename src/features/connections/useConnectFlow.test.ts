@@ -347,6 +347,48 @@ test("Cancel on the prompt after a refused login rejects with the refusal (the c
   });
 });
 
+test("a password asked with none given offers No password: the None mode goes on the connection, which connects without one (#608)", async () => {
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+    .mockResolvedValueOnce("ok");
+  const noPassword = vi.fn(async (_s: FlowSecrets, ctx: string) => `${ctx}+none`);
+  const { result } = renderHook(() => useConnectFlow(run, { noPassword }));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start({ ...none, sshSecret: "ssh" }, "ctx", { dbPassword: true });
+  });
+  await waitFor(() => expect(result.current.prompt).toEqual({ kind: "password", error: null, noPassword: true }));
+  // Nothing changes before the choice.
+  expect(noPassword).not.toHaveBeenCalled();
+  act(() => result.current.skipPassword());
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
+  expect(noPassword).toHaveBeenCalledExactlyOnceWith({ ...none, sshSecret: "ssh" }, "ctx");
+  expect(run).toHaveBeenLastCalledWith({ ...none, sshSecret: "ssh" }, "ctx+none");
+});
+
+test("No password is offered only for a password asked with none given, and only with a way to apply it (#608)", async () => {
+  const cases: [AppError, FlowSecrets, boolean][] = [
+    [{ kind: "auth", message: "password required" }, { ...none, password: "x" }, true],
+    [{ kind: "auth", message: 'password authentication failed for user "app"' }, none, true],
+    [{ kind: "auth", ssh: true, message: "ssh password required" }, none, true],
+    [{ kind: "auth", message: "password required" }, none, false],
+  ];
+  for (const [err, secrets, withHandler] of cases) {
+    const run = vi.fn().mockRejectedValue(err);
+    const handlers = withHandler ? { noPassword: vi.fn() } : {};
+    const { result, unmount } = renderHook(() => useConnectFlow(run, handlers));
+    act(() => {
+      void result.current.start(secrets, "ctx", { dbPassword: true, sshAuth: "password" });
+    });
+    await waitFor(() => expect(result.current.prompt).not.toBeNull());
+    expect(result.current.prompt).not.toHaveProperty("noPassword");
+    unmount();
+  }
+});
+
 test("abort ends a running flow at once; its late answer is dropped (#597)", async () => {
   const { run, settle } = deferredRun();
   const { result } = renderHook(() => useConnectFlow(run));

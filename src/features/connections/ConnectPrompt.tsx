@@ -4,7 +4,7 @@ import { TlsPrompt } from "./TlsPrompt";
 import type { useConnectFlow } from "./useConnectFlow";
 
 interface Props {
-  flow: Pick<ReturnType<typeof useConnectFlow>, "prompt" | "promptKey" | "submit" | "trust" | "chooseTls" | "cancel">;
+  flow: Pick<ReturnType<typeof useConnectFlow>, "prompt" | "promptKey" | "submit" | "trust" | "chooseTls" | "cancel" | "skipPassword">;
   connectionName: string;
   /** Said in a secret prompt that has no error line of its own (why it asks, #597). */
   note?: string | null;
@@ -46,6 +46,7 @@ export function ConnectPrompt({ flow, connectionName, note, okLabel }: Props) {
       okLabel={okLabel}
       onSubmit={flow.submit}
       onCancel={flow.cancel}
+      onNoPassword={p.noPassword ? flow.skipPassword : undefined}
     />
   );
 }

@@ -150,11 +150,12 @@ const NOTICE_TONE = { ok: "text-success", warn: "text-warning", error: "text-dan
 const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
 /**
- * Password storages: a Redis server often has no password, and so does ClickHouse's
- * `default` user, so "none" is one of theirs.
+ * Password storages, the same for every engine: a Redis server often has no password, and
+ * so does ClickHouse's `default` user, a PostgreSQL role under `trust` or a MySQL account
+ * created without one (#608): "No password" is offered to all, and the password prompt
+ * offers it too.
  */
-const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
-const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
+const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
 /**
  * What the SSL mode line says itself, in or under its field: not repeated after a pasted URL
  * (the verify-full a URL without sslmode gets is the mode on show, #588).
@@ -428,6 +429,17 @@ export function ConnectionForm({
       },
       canLower: (mode, job) => job.action === "test" && lowersSsl(mode, job.config),
       provideCa: () => setCaFocus((n) => n + 1),
+      // "No password" in the password prompt (#608): Password storage becomes None in the
+      // draft (saved by this Save, or by Save / Connect after a Test), as if picked in the
+      // form; the Test under way follows it (`testKey` first, as for a lowered TLS mode).
+      noPassword: async (_s, job): Promise<FormJob> => {
+        const next: ConnectionConfig = { ...cfg, passwordMode: "none" };
+        if (job.action === "test") testKey.current = connectionKey(next);
+        setCfg(next);
+        setPassword("");
+        staleRef.current?.();
+        return { ...job, config: { ...job.config, passwordMode: "none" as const } };
+      },
     },
   );
   // After the prompt is gone (its focus restore runs first, in its unmount).
@@ -953,7 +965,7 @@ export function ConnectionForm({
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
-                  {(isRedis || isClickHouse ? NO_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
+                  {PASSWORD_MODES.map((m) => (
                     <option key={m} value={m}>
                       {strings.passwordMode[m]}
                     </option>
