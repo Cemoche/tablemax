@@ -172,6 +172,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh when up --wait fails", () => {
   mkdirSync(join(root, "scripts"), { recursive: true });
   cpSync(join(import.meta.dirname, "test-dbs.sh"), join(root, "scripts/test-dbs.sh"));
   writeFileSync(join(root, "scripts/test-secrets.sh"), "exit 0\n");
+  writeFileSync(join(root, "scripts/test-tools.sh"), "exit 0\n"); // never download in a unit test
   mkdirSync(bin, { recursive: true });
   for (const tool of ["bash", "git", "head", "dirname", "awk", "touch"]) symlinkSync(which(tool), join(bin, tool));
   // `up` fails the first time only; `ps` reports mongo7 as exited, `logs` prints its error.
@@ -218,6 +219,9 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   mkdirSync(join(root, "scripts"), { recursive: true });
   cpSync(join(import.meta.dirname, "test-dbs.sh"), join(root, "scripts/test-dbs.sh"));
   writeFileSync(join(root, "scripts/test-secrets.sh"), "exit 0\n"); // no openssl, no keys
+  // No download either: the stub records that `up` ran the tools step.
+  const toolsLog = join(tmp, "mssql-tools.log");
+  writeFileSync(join(root, "scripts/test-tools.sh"), `echo ran >> '${toolsLog}'\n`);
   mkdirSync(bin, { recursive: true });
   for (const tool of ["bash", "git", "head", "dirname"]) symlinkSync(which(tool), join(bin, tool));
   writeFileSync(join(bin, "docker"), `#!/bin/bash\necho "$*" >> '${log}'\n`);
@@ -240,6 +244,13 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   };
   const SA = "sqlserver://sa:Tablemax-test-1@127.0.0.1";
   const READER = "sqlserver://reader:Tablemax-test-1@127.0.0.1";
+
+  it("up runs the backup tools step, and env prints the tools folder", () => {
+    writeFileSync(toolsLog, "");
+    run("up");
+    expect(readFileSync(toolsLog, "utf8")).toBe("ran\n");
+    expect(run("env").out).toMatch(/^export TABLEMAX_TEST_TOOLS_DIR=\S+\/\.test-tools$/m);
+  });
 
   it("env prints no SQL Server URL unless it was asked for", () => {
     expect(run("env").out).not.toMatch(/MSSQL/);
