@@ -32,8 +32,6 @@ const STAMP: &str = "20261220-101500";
 /// Fake and documented (plan, Global Constraints): every character a password file or a
 /// shell could mistreat.
 const PASSWORD: &str = "p:a\\ss\"w'o#rd ;$x";
-/// Rows of the main table.
-const ROWS: u64 = 20_000;
 
 struct Fx {
     mgr: SessionManager,
@@ -650,7 +648,7 @@ async fn schema_only_and_data_only() {
         let account = pg.account("");
         let cfg = config(DriverKind::Postgres, &pg.host, &pg.port, &account.name, SslConfig::default());
         let (ws, _) = open(&fx, cfg).await;
-        for (content, has, lacks) in [("schemaOnly", "CREATE TABLE", "COPY "), ("dataOnly", "COPY ", "CREATE TABLE")] {
+        for (content, has, lacks) in [("schemaOnly", "CREATE TABLE public.items", "COPY public.items"), ("dataOnly", "COPY public.items", "CREATE TABLE")] {
             let target = fx.out(&format!("{content}.sql"));
             let mut req = request(BackupFormat::Plain);
             req.content = serde_json::from_value(serde_json::json!(content)).unwrap();
@@ -665,7 +663,7 @@ async fn schema_only_and_data_only() {
         let account = my.account("");
         let cfg = config(DriverKind::MySql, &my.host, &my.port, &account.name, my.ssl());
         let (ws, _) = open(&fx, cfg).await;
-        for (content, has, lacks) in [("schemaOnly", "CREATE TABLE", "INSERT INTO"), ("dataOnly", "INSERT INTO", "CREATE TABLE")] {
+        for (content, has, lacks) in [("schemaOnly", "CREATE TABLE `items`", "INSERT INTO `items`"), ("dataOnly", "INSERT INTO `items`", "CREATE TABLE")] {
             let target = fx.out(&format!("{content}-{}.sql", account.name));
             let mut req = request(BackupFormat::Plain);
             req.content = serde_json::from_value(serde_json::json!(content)).unwrap();
@@ -847,9 +845,15 @@ async fn cancel_kills_and_leaves_no_file() {
         assert!(tool_holds_no_password(&name), "{name}: the tool runs at the first progress");
         let at = Instant::now();
         fx.mgr.transfers().cancel(&started.job_id).await.unwrap();
-        let last = events.last().await;
+        let mut last = events.next().await;
+        while !is_final(&last) {
+            last = events.next().await;
+        }
+        let took = at.elapsed();
         assert!(matches!(last, TransferEvent::Cancelled { rows: 0 }), "{name}: {last:?}");
-        assert!(at.elapsed() < Duration::from_secs(1), "{name}: {:?}", at.elapsed());
+        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(events.rx.try_recv().is_err(), "{name}: one final event");
         assert!(!tool_holds_no_password(&name), "{name}: the tool is gone");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(fx.out_files(), ["big.bak"]);
