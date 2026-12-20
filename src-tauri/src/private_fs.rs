@@ -37,6 +37,45 @@ pub(crate) fn create_new_private_file(path: &Path) -> io::Result<File> {
     o.open(path)
 }
 
+/// [`create_new_private_file`] opened for reading too (a part file the app later reads back
+/// through the same handle). On Windows, where 0600 means nothing and the folder's ACL may
+/// let another user in, the handle shares read and write but not delete: while it is open
+/// the name can be neither deleted nor renamed (so nobody can put a link there for a tool
+/// that opens it by name); close it before the app renames or removes the file itself.
+pub(crate) fn create_new_private_rw(path: &Path) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        o.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    o.open(path)
+}
+
+/// [`restrict_mode`] on an open handle (`fchmod`): takes away every mode bit outside `keep`.
+/// A no-op where file modes do not exist (Windows).
+#[cfg(unix)]
+pub(crate) fn restrict_open_file(file: &File, keep: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode() & 0o7777;
+    if mode & keep == mode {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode & keep))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restrict_open_file(_file: &File, _keep: u32) -> io::Result<()> {
+    Ok(())
+}
+
 /// Makes sure `path` is a regular file before a writer that opens it by name (and would
 /// follow a link, or create a readable-by-all file) appends to it: a missing file is
 /// created empty and owner-only; a symbolic link or anything else than a file is refused.

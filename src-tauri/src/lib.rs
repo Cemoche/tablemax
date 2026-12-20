@@ -175,6 +175,7 @@ pub fn run() {
             commands::backup_tools_add_folder,
             commands::backup_tools_remove_folder,
             commands::backup_preview,
+            commands::backup_start,
             commands::export_start,
             commands::import_csv_pick,
             commands::import_csv_preview,
@@ -578,7 +579,7 @@ mod tests {
         let transfers = exit.find("manager.transfers().shutdown();").unwrap();
         let removed = exit.find("backup.shutdown();").expect("the exit removes the run folder");
         assert!(transfers < removed, "{exit}");
-        for command in ["backup_tools,", "backup_tools_add_folder,", "backup_tools_remove_folder,", "backup_preview,"] {
+        for command in ["backup_tools,", "backup_tools_add_folder,", "backup_tools_remove_folder,", "backup_preview,", "backup_start,"] {
             assert!(source.contains(&format!("commands::{command}")), "{command}");
         }
     }

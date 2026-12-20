@@ -5725,6 +5725,7 @@ dependencies = [
  "data-encoding",
  "dispatch2",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "hmac",
  "http-body-util",
