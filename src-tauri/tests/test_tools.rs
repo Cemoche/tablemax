@@ -50,3 +50,11 @@ fn restore_clients_present() {
     assert!(version_of(&mysql, "mysql").contains("Ver 8.0."));
     assert!(version_of(&maria, "mariadb").contains("10.11."));
 }
+
+/// #977: MariaDB's own 11.4 build (Connector/C 3.4, linked in).
+#[test]
+fn mariadb_11_4_dump_is_runnable() {
+    let folder = common::tools_dir().join("mariadb114").join("bin");
+    let v = version_of(&folder, "mariadb-dump");
+    assert!(v.contains("mariadb-dump") && v.contains("11.4."), "{v}");
+}

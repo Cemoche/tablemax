@@ -319,13 +319,13 @@ test("no_export_entry_on_documents", async () => {
 });
 
 test("export_entry_only_where_the_backend_exports", async () => {
-  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
-    const view = render(<ObjectSidebar workspace={{ ...workspace, dialect }} />);
+  for (const dialect of ["postgres", "mySql", "sqlite", "clickHouse"] as const) {
+    const view = render(<ObjectSidebar workspace={{ ...workspace, dialect, capabilities: sqlCapabilities(dialect) }} />);
     const menu = await openMenu(/orders/);
     expect(within(menu).getByRole("menuitem", { name: M.export })).toBeTruthy();
     view.unmount();
   }
-  for (const dialect of ["sqlServer", "clickHouse"] as const) {
+  for (const dialect of ["sqlServer"] as const) {
     const view = render(<ObjectSidebar workspace={{ ...workspace, dialect, capabilities: sqlCapabilities(dialect) }} />);
     const menu = await openMenu(/orders/);
     expect(within(menu).queryByRole("menuitem", { name: M.export })).toBeNull();
