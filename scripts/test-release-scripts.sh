@@ -107,6 +107,20 @@ expect "a package with no ELF file is an error" 1 "no ELF file found" \
   bash "$SMOKE" glibc 99.0 "$TMP/empty.deb"
 expect "unknown subcommand prints usage" 2 "Usage:" bash "$SMOKE" nope
 
+# appimage-fuse: usage, a missing file, and the in-container checks against stub "AppImages"
+# (the real mount runs in the release workflow only).
+expect "appimage-fuse: no file prints the usage line" 1 "usage: appimage-fuse <file.AppImage> [seconds] [image]" \
+  bash "$SMOKE" appimage-fuse
+expect "appimage-fuse: a missing file fails" 1 "no such file" bash "$SMOKE" appimage-fuse "$TMP/nope.AppImage"
+printf '#!/bin/sh\nexit 3\n' >"$TMP/fuse-exits.AppImage"
+printf '#!/bin/sh\nsleep 30\n' >"$TMP/fuse-nomount.AppImage"
+expect "appimage-fuse: an AppImage that exits fails" 1 "FAIL AppImage exited with 3 before 4s without extract-and-run" \
+  env SMOKE_XVFB=env bash "$SMOKE" appimage-fuse-here "$TMP/fuse-exits.AppImage" 4
+expect "appimage-fuse: an AppImage that runs without a FUSE mount fails" 1 "nothing is mounted through FUSE" \
+  env SMOKE_XVFB=env bash "$SMOKE" appimage-fuse-here "$TMP/fuse-nomount.AppImage" 4
+expect "appimage-fuse: seconds below 2 are refused" 1 "seconds must be a number of 2 or more" \
+  env SMOKE_XVFB=env bash "$SMOKE" appimage-fuse-here "$TMP/fuse-nomount.AppImage" 1
+
 # --- font licence in the packages (#384) ---------------------------------------------
 mkdir -p "$TMP/lic/DEBIAN" "$TMP/lic/usr/share/doc/tablemax"
 cp "$TMP/deb/DEBIAN/control" "$TMP/lic/DEBIAN/control"
