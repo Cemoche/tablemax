@@ -126,6 +126,13 @@ interface ChromeState {
   /** WorkspaceView offers while it can show the dialog; withdrawing drops `workspaceId`'s own offer only. */
   setUsersHost: (workspaceId: string, hosting: boolean) => void;
   /**
+   * The last request to open the backup window (backup plan, Task 11) for one workspace (the
+   * palette's and the sidebar's Back Up Database…, Task 12). The WorkspaceView of that
+   * workspace owns the window and answers a new `seq` only, when its connection can back up.
+   */
+  backupRequest: { workspaceId: string; seq: number } | null;
+  requestBackup: (workspaceId: string) => void;
+  /**
    * One-shot requests to a SQL tab, consumed by the tab (also when it mounts after the
    * request, e.g. a tab just opened): run all of it, insert text at the cursor.
    */
@@ -206,6 +213,9 @@ export const useChrome = create<ChromeState>((set, get) => ({
       // Another view that took over since keeps its offer.
       return s.usersHost === workspaceId ? { usersHost: null } : s;
     }),
+  backupRequest: null,
+  requestBackup: (workspaceId) =>
+    set((s) => ({ backupRequest: { workspaceId, seq: (s.backupRequest?.seq ?? 0) + 1 } })),
   runRequests: {},
   requestRun: (tabId) => set((s) => ({ runRequests: bump(s.runRequests, tabId) })),
   takeRun: (tabId) => {
