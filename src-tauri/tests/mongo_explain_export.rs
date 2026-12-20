@@ -102,25 +102,21 @@ impl Scratch {
     /// The cursors left open on the server on this collection, by any user: their
     /// `$currentOp` entries.
     async fn cursors(&self) -> Vec<Document> {
-        let ns = format!("{DB}.{}", self.name);
-        let mut cursor = self
-            .client
-            .database("admin")
-            .aggregate([
-                doc! {"$currentOp": {"allUsers": true, "idleCursors": true}},
-                doc! {"$match": {"ns": ns.as_str(), "cursor": {"$exists": true}}},
-            ])
-            .await
-            .unwrap();
-        let mut found = Vec::new();
-        while cursor.advance().await.unwrap() {
-            found.push(cursor.deserialize_current().unwrap());
-        }
-        found
+        cursors_on(&self.client, &self.name).await
     }
 
     async fn open_cursors(&self) -> usize {
         self.cursors().await.len()
+    }
+
+    /// Waits until a `find` on this collection runs on the server (so it was sent); panics
+    /// after 10 s.
+    async fn find_running(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !find_running_on(&self.client, &self.name).await {
+            assert!(Instant::now() < deadline, "the export's find never ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Waits until no cursor of this collection is open (the driver kills a dropped one in
@@ -145,6 +141,39 @@ impl Scratch {
         self.coll().drop().await.unwrap();
         self.client.shutdown().immediate(true).await;
     }
+}
+
+/// Whether a `find` on `DB.name` runs on the server, seen by `client` (`root`).
+async fn find_running_on(client: &mongodb::Client, name: &str) -> bool {
+    let ns = format!("{DB}.{name}");
+    let mut ops = client
+        .database("admin")
+        .aggregate([
+            doc! {"$currentOp": {"allUsers": true}},
+            doc! {"$match": {"ns": ns.as_str(), "command.find": {"$exists": true}}},
+        ])
+        .await
+        .unwrap();
+    ops.advance().await.unwrap()
+}
+
+/// The `$currentOp` entries of the cursors open on `DB.name`, by any user, seen by `client`
+/// (`root`).
+async fn cursors_on(client: &mongodb::Client, name: &str) -> Vec<Document> {
+    let ns = format!("{DB}.{name}");
+    let mut cursor = client
+        .database("admin")
+        .aggregate([
+            doc! {"$currentOp": {"allUsers": true, "idleCursors": true}},
+            doc! {"$match": {"ns": ns.as_str(), "cursor": {"$exists": true}}},
+        ])
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    while cursor.advance().await.unwrap() {
+        found.push(cursor.deserialize_current().unwrap());
+    }
+    found
 }
 
 /// The parsed reply of an explain.
@@ -811,9 +840,15 @@ fn slow_query(n: u32) -> DocumentQuery {
 }
 
 /// Cancelled before the driver holds its cursor (#912): there is then no cursor for the
-/// driver to kill, while the server finishes the `find` (a closed connection does not stop
-/// it) and opens the cursor anyway, left for the server's ten-minute timeout. The export's
+/// driver to kill, while the server may finish the `find` (it stops one whose connection
+/// closed only if it notices in time) and open the cursor anyway, left for the server's
+/// ten-minute timeout. The export's
 /// session kill (`killSessions`) stops the `find` and closes any cursor it opened.
+///
+/// The kill is sent in the background: the cursor may show until it lands, which can be
+/// after the `find`'s end on a loaded machine (#983,
+/// `export_killed_after_its_find_answered_leaves_no_cursor`). What must hold is that none is
+/// left once the `find` would have ended.
 #[tokio::test]
 async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
     let scratch = Scratch::new("early").await;
@@ -823,17 +858,12 @@ async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
 
     // While the `find` runs on the server (its first batch takes about a second here).
     let export = spawn_export(&s, &o, &slow_query(3000));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    scratch.find_running().await;
     export.abort();
     let _ = export.await;
     // Long enough for the `find` to have finished and opened its cursor, were it left alone.
-    let end = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < end {
-        let open = scratch.cursors().await;
-        let seen: Vec<String> = open.iter().map(describe).collect();
-        assert!(open.is_empty(), "cancelled during its find: {seen:#?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    scratch.no_cursor_left("cancelled during its find").await;
 
     // The moment its `find` answers (the cursor shows on the server, the answer still on
     // its way): a window a few milliseconds wide, tried several times.
@@ -852,6 +882,71 @@ async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
         let _ = export.await;
         scratch.no_cursor_left("cancelled as its find answers").await;
     }
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// Cancelled during its `find`, the export's kill reaching the server only once the `find`
+/// has answered and opened its cursor (#983: on a loaded CI runner the kill, which runs on
+/// the test's thread, landed after the end of the `find`). The reply is never read, so the
+/// driver holds no cursor to kill: only the session kill closes it, and it must.
+#[tokio::test]
+async fn export_killed_after_its_find_answered_leaves_no_cursor() {
+    let scratch = Scratch::new("late").await;
+    scratch.fill(20_000).await;
+    let s = reader().await;
+    let o = scratch.obj();
+
+    // The server also stops a `find` itself once it notices its client went away
+    // (`ClientDisconnect`, seen here about half a second into a `find`): then no cursor
+    // opens and the round proves nothing. So the `find` is a short one (a fifth of a second
+    // here), and rounds are tried until one has it answer before the kill.
+    let short = slow_query(1000);
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds <= 20, "no round had the find answer before the kill");
+        let export = spawn_export(&s, &o, &short);
+        scratch.find_running().await;
+        export.abort();
+        let _ = export.await;
+        // This test's runtime has a single thread, which also runs the kill the cancel
+        // spawned (and the driver's tasks that connect it): blocking that thread until
+        // another one sees how the `find` ended makes the kill land after it.
+        let name = scratch.name.clone();
+        let answered = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let root = mongodb::Client::with_uri_str(&mongo_urls()[0])
+                    .await
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let answered = loop {
+                    if !cursors_on(&root, &name).await.is_empty() {
+                        break true;
+                    }
+                    if !find_running_on(&root, &name).await {
+                        // Ended between the two reads, or stopped without a cursor.
+                        break !cursors_on(&root, &name).await.is_empty();
+                    }
+                    assert!(Instant::now() < deadline, "the find never ended");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                root.shutdown().immediate(true).await;
+                answered
+            })
+        })
+        .join()
+        .unwrap();
+        scratch.no_cursor_left("killed after its find answered").await;
+        if answered {
+            break;
+        }
+    }
+    eprintln!("the find answered before the kill in round {rounds}");
     s.close().await.unwrap();
     scratch.remove().await;
 }
