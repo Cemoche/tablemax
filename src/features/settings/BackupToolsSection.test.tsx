@@ -21,6 +21,7 @@ const tool = (over: Partial<DumpTool>): DumpTool => ({
 });
 
 const STATE: BackupToolsState = {
+  pgDumpMinMajor: 12,
   folders: ["/usr/lib/postgresql/16/bin"],
   tools: [
     tool({}),
@@ -43,7 +44,7 @@ const STATE: BackupToolsState = {
   ],
 };
 
-const EMPTY: BackupToolsState = { folders: [], tools: [] };
+const EMPTY: BackupToolsState = { pgDumpMinMajor: 12, folders: [], tools: [] };
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -203,4 +204,15 @@ test("a press while a call runs does not start a second one", async () => {
   expect(ipc.backupTools).toHaveBeenCalledTimes(1);
   release(null);
   await vi.waitFor(() => expect(add).not.toHaveAttribute("aria-disabled"));
+});
+
+test("says_why_a_pg_dump_before_the_minimum_is_not_used", async () => {
+  vi.mocked(ipc.backupTools).mockResolvedValue({
+    ...STATE,
+    tools: [tool({ id: "3333333333333333", version: "11.22" }), tool({})],
+  });
+  render(<BackupToolsSection shown />);
+  const rows = await within(await screen.findByRole("list", { name: B.toolsLabel })).findAllByRole("listitem");
+  expect(rows[0]).toHaveTextContent(B.tooOld(12));
+  expect(rows[1]).not.toHaveTextContent(B.tooOld(12));
 });

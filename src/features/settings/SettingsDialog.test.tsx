@@ -156,7 +156,7 @@ test("the section list moves with the arrow keys, Home and End", async () => {
 });
 
 test("the Backup Tools section is listed, reached with the keyboard, and scans only once shown", async () => {
-  vi.mocked(ipc.backupTools).mockResolvedValue({ folders: [], tools: [] });
+  vi.mocked(ipc.backupTools).mockResolvedValue({ pgDumpMinMajor: 12, folders: [], tools: [] });
   setup();
   // Every section is mounted: the hidden Backup Tools one asks the backend nothing yet.
   expect(ipc.backupTools).not.toHaveBeenCalled();

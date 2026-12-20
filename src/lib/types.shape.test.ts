@@ -296,8 +296,8 @@ test("DumpTool, BackupToolsState and BackupPreview fixtures", () => {
   const flavors: DumpTool["flavor"][] = ["postgres", "mysql", "mariadb"];
   const sources: DumpTool["source"][] = ["folder", "path", "known"];
   expect([kinds, flavors, sources].map((l) => l.length)).toEqual([3, 3, 3]);
-  const state: BackupToolsState = { folders: ["/opt/pg/bin"], tools: [tool] };
-  expect(Object.keys(state)).toEqual(["folders", "tools"]);
+  const state: BackupToolsState = { pgDumpMinMajor: 12, folders: ["/opt/pg/bin"], tools: [tool] };
+  expect(Object.keys(state).sort()).toEqual(["folders", "pgDumpMinMajor", "tools"]);
   const preview: BackupPreview = JSON.parse(
     `{"serverVersion":"16.4","flavor":"postgres","tool":${JSON.stringify(tool)},"alternatives":[],"warnings":["w"],"command":"pg_dump --file='<output file>'","fileName":"shop-20261220-101500.dump","missing":null}`,
   );

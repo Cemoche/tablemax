@@ -34,8 +34,9 @@ use crate::error::{AppError, AppResult, ErrorKind};
 pub const NO_TOOL_IN_FOLDER: &str = "no pg_dump, mysqldump or mariadb-dump in this folder";
 /// Refusal of a requested tool that cannot back up the server.
 pub const TOOL_NOT_USABLE: &str = "this dump tool cannot back up this server";
-/// The oldest `pg_dump` used: `passfile` in the connection string needs 10.
-pub const PG_DUMP_MIN_MAJOR: u32 = 10;
+/// The oldest `pg_dump` used. One constant for the tool choice and for the arguments
+/// (`args.rs` refuses an older one): `gssencmode=disable` needs 12.
+pub use super::args::PG_DUMP_MIN_MAJOR;
 /// Version of the folders file (`backup-tools.json`).
 const FOLDERS_FILE_VERSION: u32 = 1;
 
@@ -687,8 +688,26 @@ fn usable(server: &ServerVersion, tools: &[DumpTool]) -> Vec<(DumpTool, Option<S
     ranked.into_iter().map(|(_, t, w)| (t, w)).collect()
 }
 
+/// Why a requested tool is refused: the reason when the data tells it (a `pg_dump` older than
+/// the minimum), else the generic refusal.
+fn refusal(tools: &[DumpTool], wanted: &str) -> AppError {
+    let old_pg_dump = tools.iter().find(|t| t.id == wanted).filter(|t| {
+        t.kind == ToolKind::PgDump && tool_version(t).is_some_and(|v| v.major < PG_DUMP_MIN_MAJOR)
+    });
+    match old_pg_dump {
+        Some(t) => AppError::new(
+            ErrorKind::Invalid,
+            format!(
+                "{TOOL_NOT_USABLE}: {} is too old, pg_dump {PG_DUMP_MIN_MAJOR} or later is needed",
+                tool_label(t)
+            ),
+        ),
+        None => AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE),
+    }
+}
+
 /// Picks the dump tool for `server` among `tools` (the rule of the plan's Global
-/// Constraints): PostgreSQL — a `pg_dump` ≥ 10 and ≥ the server's major, the smallest such
+/// Constraints): PostgreSQL — a `pg_dump` ≥ 12 (`PG_DUMP_MIN_MAJOR`) and ≥ the server's major, the smallest such
 /// major, then the newest minor; MySQL / MariaDB — the server's family: same series, else
 /// the smallest newer series, else the newest older one (warning), else the other family
 /// (warning). `wanted` (a tool id from the window) must be one of the usable tools
@@ -700,8 +719,8 @@ pub fn choose(
 ) -> AppResult<Choice> {
     let mut ranked = usable(server, tools);
     if ranked.is_empty() {
-        if wanted.is_some() {
-            return Err(AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE));
+        if let Some(id) = wanted {
+            return Err(refusal(tools, id));
         }
         let sv = server.version;
         let (kind, min_version) = match server.flavor {
@@ -723,7 +742,7 @@ pub fn choose(
         Some(id) => ranked
             .iter()
             .position(|(t, _)| t.id == id)
-            .ok_or_else(|| AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE))?,
+            .ok_or_else(|| refusal(tools, id))?,
     };
     let (tool, warning) = ranked.remove(index);
     Ok(Choice::Picked {
@@ -920,16 +939,47 @@ mod tests {
     }
 
     #[test]
-    fn choose_pg_minimum_ten() {
-        // A 9.6 pg_dump is never used, even for a 9.6 server: `passfile` needs 10.
+    fn choose_pg_minimum_twelve() {
+        // A pg_dump before 12 is never used, even for an old server: the arguments refuse it.
+        assert_eq!(PG_DUMP_MIN_MAJOR, super::super::args::PG_DUMP_MIN_MAJOR);
         let s96 = server(Flavor::Postgres, v(9, 6, 24));
         match choose(&s96, &[pg("p96", "9.6.24")], None).unwrap() {
-            Choice::Missing(m) => assert_eq!(m.min_version, "10"),
+            Choice::Missing(m) => assert_eq!(m.min_version, "12"),
             other => panic!("{other:?}"),
         }
         let (id, _, _) =
             picked(choose(&s96, &[pg("p96", "9.6.24"), pg("p12", "12.1")], None).unwrap());
         assert_eq!(id, "p12");
+    }
+
+    #[test]
+    fn pg_dump_before_12_is_not_chosen_and_refused_with_the_reason() {
+        let s16 = server(Flavor::Postgres, v(16, 4, 0));
+        let old = [pg("p10", "10.23"), pg("p11", "11.22")];
+        assert!(matches!(
+            choose(&s16, &old, None).unwrap(),
+            Choice::Missing(_)
+        ));
+        // An old server: 11 is not offered next to a 16 either.
+        let s11 = server(Flavor::Postgres, v(11, 2, 0));
+        let (id, alts, _) =
+            picked(choose(&s11, &[old[1].clone(), pg("p16", "16.2")], None).unwrap());
+        assert_eq!((id.as_str(), alts), ("p16", vec![]));
+        // Asked for by id: refused, and the message says why.
+        for wanted in ["p10", "p11"] {
+            let err = choose(&s16, &old, Some(wanted)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(
+                err.message.contains("pg_dump 12 or later is needed"),
+                "{}",
+                err.message
+            );
+        }
+        let err = choose(&s11, &[old[1].clone(), pg("p16", "16.2")], Some("p11")).unwrap_err();
+        assert!(err.message.contains("12 or later"), "{}", err.message);
+        // Another reason keeps the generic text.
+        let err = choose(&s16, &[pg("p14", "14.1")], Some("p14")).unwrap_err();
+        assert_eq!(err.message, TOOL_NOT_USABLE);
     }
 
     fn my(id: &str, version: &str) -> DumpTool {
