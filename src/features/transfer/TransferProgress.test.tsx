@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -180,3 +180,44 @@ test("a failed cancel call is shown", () => {
   show({ cancelError: { kind: "io", message: "gone" } });
   expect(screen.getByText(t.cancelFailed("gone"))).toBeInTheDocument();
 });
+
+test("backup_shows_step_not_rows", () => {
+  show({ kind: "backup", title: "Back up app", rows: 0, bytes: 4000, totalBytes: null, step: "dumping table public.orders" });
+  // A dump tool reports no row count: size and time only, and what it is doing.
+  expect(screen.queryByText(/rows/)).toBeNull();
+  expect(screen.getByText(/^4\.0 KB · /)).toBeInTheDocument();
+  expect(screen.getByText("dumping table public.orders")).toBeInTheDocument();
+  expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuetext", "4.0 KB");
+  // A failed or cancelled backup wrote nothing under the chosen name either.
+  cleanupAndShow({ kind: "backup", status: "cancelled", endedAt: Date.now() });
+  expect(screen.getByText(t.noFileExport)).toBeInTheDocument();
+});
+
+test("log_disclosure", async () => {
+  const log = ["pg_dump: dumping contents of table \"public.orders\"", "pg_dump: <b>not markup</b>"];
+  cleanupAndShow({ kind: "backup", status: "finished", endedAt: Date.now(), log });
+  // Folded at first; the button says whether it is open.
+  const toggle = screen.getByRole("button", { name: t.showLog });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("region", { name: t.logLabel })).toBeNull();
+  await userEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(toggle).toHaveAccessibleName(t.hideLog);
+  const region = screen.getByRole("region", { name: t.logLabel });
+  expect(region.textContent).toBe(log.join("\n"));
+  expect(region.querySelector("b")).toBeNull();
+  await userEvent.click(toggle);
+  expect(screen.queryByRole("region", { name: t.logLabel })).toBeNull();
+  // A failed backup shows its log too; a running one or one without a log has no button.
+  cleanupAndShow({ kind: "backup", status: "failed", endedAt: Date.now(), error: { kind: "io", message: "x" }, log });
+  expect(screen.getByRole("button", { name: t.showLog })).toBeInTheDocument();
+  cleanupAndShow({ kind: "backup", log });
+  expect(screen.queryByRole("button", { name: t.showLog })).toBeNull();
+  cleanupAndShow({ kind: "backup", status: "finished", endedAt: Date.now(), log: [] });
+  expect(screen.queryByRole("button", { name: t.showLog })).toBeNull();
+});
+
+function cleanupAndShow(over: Partial<Transfer>) {
+  cleanup();
+  return show(over);
+}

@@ -28,6 +28,10 @@ vi.mock("./ObjectSidebar", () => ({ ObjectSidebar: () => null }));
 vi.mock("../editor/QueryTab", () => ({ QueryTab: () => <div data-testid="sql-editor" /> }));
 vi.mock("../console/RedisConsoleTab", () => ({ RedisConsoleTab: () => <div data-testid="console" /> }));
 vi.mock("../grid/TableDataTab", () => ({ TableDataTab: () => null }));
+// The backup window has its own tests: here, only which workspace it is mounted for.
+vi.mock("../backup/BackupDialog", () => ({
+  BackupDialog: ({ workspace: w }: { workspace: Workspace }) => <div role="dialog" aria-label={`backup ${w.id}`} />,
+}));
 
 const workspace: Workspace = {
   id: "w1",
@@ -649,4 +653,24 @@ test("diagram_tab_renders_its_content", async () => {
 test("status_connecting_message_is_a_status_region", () => {
   render(<WorkspaceView workspace={{ ...workspace, status: "connecting", tabs: [], activeTabId: null, mru: [] }} />);
   expect(screen.getByText(strings.session.connecting)).toHaveAttribute("role", "status");
+});
+
+test("backup_request_mounts_the_dialog_for_its_workspace", () => {
+  const backupDialog = (wsId: string) => screen.queryByRole("dialog", { name: `backup ${wsId}` });
+  const request = (wsId: string) => act(() => useChrome.getState().requestBackup(wsId));
+  // Off (every engine until the backup plan's Task 12): a request does nothing.
+  renderLive({ capabilities: sqlCapabilities("postgres") });
+  request("w1");
+  expect(backupDialog("w1")).toBeNull();
+  // On: a request for another workspace does nothing; one for this workspace opens its window.
+  renderLive({ capabilities: { ...sqlCapabilities("postgres"), backup: true } });
+  request("w2");
+  expect(backupDialog("w1")).toBeNull();
+  request("w1");
+  expect(backupDialog("w1")).toBeInTheDocument();
+  // The window goes with the connection.
+  act(() =>
+    useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, status: "disconnected" as const })) })),
+  );
+  expect(backupDialog("w1")).toBeNull();
 });
