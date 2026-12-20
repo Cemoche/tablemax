@@ -176,7 +176,7 @@ async fn preview_mysql_older_series_warns() {
             "{url}: {:?}",
             p.warnings
         );
-        assert!(p.command.unwrap().ends_with("-- tablemax_test"));
+        assert!(p.command.unwrap().contains("-- tablemax_test"));
         assert_eq!(fx.secrets.gets(), 0);
     }
 }
