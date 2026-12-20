@@ -38,11 +38,14 @@ export const SHOWN_MAX = 200;
 export const FILTER_VALUE_MAX = 16 * 1024;
 
 /**
- * Characters the reader stepped over since the last reset: a work counter for the tests,
- * which measure cost in characters read, not in time (a string inside a container may be
- * counted twice: an upper bound).
+ * A work counter a test hands to a reader: the characters it stepped over, for tests that
+ * measure cost in characters read, not in time (a string inside a container may be counted
+ * twice: an upper bound). The reader keeps no counter of its own: without a meter nothing
+ * is counted.
  */
-export const readerWork = { chars: 0 };
+export interface WorkMeter {
+  chars: number;
+}
 
 const isSpace = (c: number) => c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09;
 
@@ -52,12 +55,12 @@ function skipSpace(src: string, i: number): number {
 }
 
 /** The end of the string token opening at `i` (after its closing quote); -1 when unclosed. */
-function stringEnd(src: string, i: number): number {
+function stringEnd(src: string, i: number, meter?: WorkMeter): number {
   for (let j = i + 1; j < src.length; j++) {
     const c = src.charCodeAt(j);
     if (c === 0x5c) j++;
     else if (c === 0x22) {
-      readerWork.chars += j + 1 - i;
+      if (meter) meter.chars += j + 1 - i;
       return j + 1;
     }
   }
@@ -77,6 +80,8 @@ export class TokenIndex {
   private starts = new Int32Array(64);
   private ends = new Int32Array(64);
   private n = 0;
+  /** The test's work counter, when it gave one (`readText`); spans read with this index feed it. */
+  meter?: WorkMeter;
   /** Records a token start; its end is set later (`close`). Returns its slot. */
   open(start: number): number {
     if (this.n === this.starts.length) {
@@ -125,8 +130,9 @@ const HEX4 = /[0-9a-fA-F]{4}/y;
  * Refused: anything malformed (with the one-based position of the first fault), and more
  * than MAX_DEPTH levels of nesting.
  */
-export function readText(src: string): CheckedText {
+export function readText(src: string, meter?: WorkMeter): CheckedText {
   const index = new TokenIndex();
+  index.meter = meter;
   // Open containers: their slot in the index, and whether each is an object.
   const slots: number[] = [];
   const isObj: boolean[] = [];
@@ -136,7 +142,7 @@ export function readText(src: string): CheckedText {
     problem: strings.documents.tree.notJson(Math.min(at, src.length) + 1),
   });
   const len = src.length;
-  readerWork.chars += len;
+  if (meter) meter.chars += len;
   let i = skipSpace(src, 0);
   const rootStart = i;
   // Expect a value at i, then what may follow it.
@@ -248,7 +254,7 @@ export function spanAt(src: string, i: number, index?: TokenIndex | null): Span 
   const c = src[start];
   const known = index ? index.endOf(start) : -1;
   if (c === '"') {
-    const end = known >= 0 ? known : stringEnd(src, start);
+    const end = known >= 0 ? known : stringEnd(src, start, index?.meter);
     return end < 0 ? null : { kind: "string", start, end };
   }
   if ((c === "{" || c === "[") && known >= 0) return { kind: c === "{" ? "object" : "array", start, end: known };
@@ -258,14 +264,14 @@ export function spanAt(src: string, i: number, index?: TokenIndex | null): Span 
     for (let j = start; j < src.length; j++) {
       const d = src.charCodeAt(j);
       if (d === 0x22) {
-        const e = stringEnd(src, j);
+        const e = stringEnd(src, j, index?.meter);
         if (e < 0) return null;
         j = e - 1;
       } else if (d === 0x7b || d === 0x5b) depth++;
       else if (d === 0x7d || d === 0x5d) {
         depth--;
         if (depth === 0) {
-          readerWork.chars += j + 1 - start;
+          if (index?.meter) index.meter.chars += j + 1 - start;
           return { kind: c === "{" ? "object" : "array", start, end: j + 1 };
         }
       }
@@ -725,8 +731,11 @@ export class DocReader {
   private readonly index: TokenIndex | null;
   private kids = new Map<number, Listing>();
   private infos = new Map<number, ValueInfo>();
-  constructor(readonly src: string) {
-    const r = readText(src);
+  constructor(
+    readonly src: string,
+    meter?: WorkMeter,
+  ) {
+    const r = readText(src, meter);
     this.root = r.root;
     this.index = r.index;
     this.problem = r.problem;
