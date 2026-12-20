@@ -5,6 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, actionCapability, useAction } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
+import type { BackupToolsState } from "../../lib/types";
 import type { Workspace } from "../../stores/workspaces";
 import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { useFlags } from "../../stores/flags";
@@ -1201,4 +1202,13 @@ test("check_now_shows_up_to_date: Check Now reads the manifest, says the version
   vi.mocked(ipc.updateCheck).mockRejectedValue({ kind: "connection", message: "offline" });
   await userEvent.click(within(group).getByRole("button", { name: U.checkNow }));
   expect(await within(group).findByRole("alert")).toHaveTextContent(U.checkFailed("offline"));
+});
+
+test("opened on Backup Tools: that section is shown and its heading has the focus", async () => {
+  vi.mocked(ipc.backupTools).mockResolvedValue({ folders: [], tools: [] } as unknown as BackupToolsState);
+  render(<SettingsDialog onClose={vi.fn()} initialSection="backupTools" />);
+  expect(screen.getByRole("tab", { name: SEC.backupTools })).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("tabpanel")).toHaveAccessibleName(SEC.backupTools);
+  expect(screen.getByRole("heading", { name: strings.backupTools.toolsTitle })).toHaveFocus();
+  expect(await screen.findByText(strings.backupTools.emptyTitle)).toBeInTheDocument();
 });
