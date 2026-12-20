@@ -125,6 +125,8 @@ compose_up() {
 case "${1:-}" in
   up)
     bash scripts/test-secrets.sh
+    # Pinned pg_dump / mysqldump / mariadb-dump for the backup tests (.test-tools/, no root).
+    bash scripts/test-tools.sh
     if [[ "$SQLSERVER" == 1 ]]; then
       compose_up "${MSSQL_PROFILE[@]}"
       # Databases, fixture schema and the reader login (tests/docker/mssql-init.sql);
@@ -162,6 +164,8 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_REDIS_URLS='${REDIS_URLS}'"
     echo "export TABLEMAX_TEST_REDIS_READER_URL='${REDIS_READER_URL}'"
     echo "export TABLEMAX_TEST_REDIS_TLS_URL='${REDIS_TLS_URL}'"
+    # The backup tools of scripts/test-tools.sh, installed by `up` in this checkout.
+    echo "export TABLEMAX_TEST_TOOLS_DIR=$(pwd)/.test-tools"
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"

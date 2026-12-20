@@ -10,6 +10,7 @@ src-tauri/gen/schemas/
 *.tsbuildinfo
 .env
 .test-secrets/
+.test-tools/
 
 # Claude Code: in .claude/, only the shared workflow kit named below is tracked.
 # Everything else there (personal settings, worktrees, backups, other agents or skills)

@@ -915,6 +915,17 @@ The test sshd host keys (Ed25519 and ECDSA) are generated once in `.test-secrets
 so their fingerprints survive image rebuilds. `pnpm demo:db` seeds a demo database and
 registers demo connections.
 
+`up` then runs `scripts/test-tools.sh`, which installs the native backup tools the backup tests
+drive into `.test-tools/` (gitignored): `pg_dump`, `pg_restore` and `psql` 16, `mysqldump`
+and `mysql` 8.0, `mariadb-dump` and `mariadb` 10.11. They are the Ubuntu 24.04 packages,
+fetched by exact URL, checked against the SHA-256 written in the script and unpacked with
+`dpkg-deb -x` (no root, no apt, so the MySQL and MariaDB clients sit side by side), each
+behind a small wrapper that sets `LD_LIBRARY_PATH`. The second `up` downloads nothing; a
+changed list of packages stops the script until `.test-tools/` is deleted. `env` prints
+`TABLEMAX_TEST_TOOLS_DIR`, the folder the tests use (`common::tool_folders()`); CI caches
+`.test-tools/` by the script's hash. Needs `curl`, `dpkg-deb`, `sha256sum` and `ldd`, on
+x86_64 Linux.
+
 SQL Server 2022 is part of the stack on demand only: it needs about 2 GB of RAM and its
 image (2 GB on disk) exists for amd64 only. `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` (or
 `TABLEMAX_TEST_SQLSERVER=1 scripts/test-dbs.sh up`, then the same variable for `env`) starts
@@ -928,7 +939,7 @@ tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
 
 ### Two worktrees side by side
 
-Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
+Each checkout has its own `.test-secrets/` and `.test-tools/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
 `tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
 ClickHouse, 63791 and 63792 for Redis; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when
