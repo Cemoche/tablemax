@@ -410,6 +410,111 @@ impl FileSink {
     }
 }
 
+/// A part file written by someone else than the app (a dump tool given its path, or a
+/// blocking compressor): reserved empty next to the target like [`FileSink`]'s (same name
+/// rule, exclusive, owner-only on Unix, registered on the job for app exit), moved to the
+/// target only by [`PartFile::commit`]. Dropped without it, the file is removed. A file
+/// that existed under the chosen name when it was reserved was confirmed by the save
+/// dialog and is replaced only at the commit; one created meanwhile is kept.
+pub struct PartFile {
+    path: PathBuf,
+    target: PathBuf,
+    how: Finish,
+    parts: PartPaths,
+    committed: bool,
+}
+
+impl PartFile {
+    /// Reserves the empty part file of `target` for `job`. Blocking: call it through
+    /// `spawn_blocking`. A cancelled job reserves nothing (`Cancelled`).
+    pub fn reserve(target: &Path, job: &Job) -> AppResult<PartFile> {
+        if job.is_cancelled() {
+            return Err(cancelled());
+        }
+        let path = part_path(target)?;
+        let parts = job.part_paths();
+        parts.add(path.clone());
+        match create_part(&path, target, true) {
+            Ok((file, how)) => {
+                drop(file);
+                Ok(PartFile {
+                    path,
+                    target: target.to_path_buf(),
+                    how,
+                    parts,
+                    committed: false,
+                })
+            }
+            Err(e) => {
+                parts.remove(&path);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Its size now (0 when it cannot be read).
+    pub fn size(&self) -> u64 {
+        fs::symlink_metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Syncs the file, keeps it owner-only (Unix) and moves it to the target (the rule of
+    /// [`FileSink::commit`]); returns its size. Blocking. On error the part is removed.
+    pub fn commit(mut self) -> AppResult<u64> {
+        let moved = (|| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .open(&self.path)
+                .map_err(|e| io_err("could not write the file", e))?;
+            if !file
+                .metadata()
+                .map_err(|e| io_err("could not write the file", e))?
+                .is_file()
+            {
+                return Err(AppError::new(ErrorKind::Io, "could not save the file: not a regular file"));
+            }
+            file.sync_all()
+                .map_err(|e| io_err("could not write the file", e))?;
+            let size = file.metadata().map_or(0, |m| m.len());
+            drop(file);
+            private_fs::restrict_mode(&self.path, 0o600)
+                .map_err(|e| io_err("could not save the file", e))?;
+            finish(&self.path, &self.target, self.how)?;
+            Ok(size)
+        })();
+        if moved.is_ok() {
+            self.committed = true;
+            self.parts.remove(&self.path);
+        }
+        moved
+    }
+}
+
+impl std::fmt::Debug for PartFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartFile")
+            .field("path", &self.path)
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+            self.parts.remove(&self.path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -781,5 +886,61 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Io, "{}", err.message);
         assert!(!target.exists());
         assert!(!dir.exists());
+    }
+
+    /// A part file someone else writes: reserved empty and owner-only next to the target,
+    /// moved only by `commit` (replacing a file the dialog confirmed), removed when dropped.
+    #[test]
+    fn part_file_reserve_commit_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shop.dump");
+        fs::write(&target, "old").unwrap();
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Backup).unwrap();
+
+        let part = PartFile::reserve(&target, &job).unwrap();
+        let name = part.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_part_of(&name, "shop.dump"), "{name}");
+        assert_eq!(part.size(), 0);
+        assert_eq!(job.part_paths().list(), vec![part.path().to_path_buf()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(part.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Written by the tool; dropped without commit: gone, the old file intact.
+        fs::write(part.path(), "half").unwrap();
+        drop(part);
+        assert_eq!(names(dir.path()), vec!["shop.dump"]);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert!(job.part_paths().list().is_empty());
+
+        let part = PartFile::reserve(&target, &job).unwrap();
+        fs::write(part.path(), "dump!").unwrap();
+        assert_eq!(part.size(), 5);
+        assert_eq!(part.commit().unwrap(), 5);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "dump!");
+        assert_eq!(names(dir.path()), vec!["shop.dump"]);
+        assert!(job.part_paths().list().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the backup is owner-only");
+        }
+
+        // A file created meanwhile under a name that did not exist is kept.
+        let fresh = dir.path().join("new.sql");
+        let part = PartFile::reserve(&fresh, &job).unwrap();
+        fs::write(&fresh, "theirs").unwrap();
+        assert_eq!(part.commit().unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["new.sql", "shop.dump"]);
+
+        // A cancelled job reserves nothing.
+        t.shutdown();
+        assert_eq!(PartFile::reserve(&target, &job).unwrap_err().kind, ErrorKind::Cancelled);
+        assert_eq!(names(dir.path()), vec!["new.sql", "shop.dump"]);
     }
 }

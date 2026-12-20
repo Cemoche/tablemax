@@ -131,16 +131,20 @@ fn sqlite_preview(target: &BackupTarget, req: &BackupRequest) -> AppResult<Backu
     })
 }
 
-/// `<base>-<stamp>.<ext>`, made safe by `suggested_name`.
-pub fn file_name(base: &str, req: &BackupRequest) -> String {
-    let kind = match req.format {
+/// The kind of file a request writes (the save dialog's filter and extension).
+pub fn save_kind(req: &BackupRequest) -> SaveKind {
+    match req.format {
         BackupFormat::Custom => SaveKind::Dump,
         BackupFormat::Plain if req.gzip => SaveKind::SqlGz,
         BackupFormat::Plain => SaveKind::Sql,
         BackupFormat::SqliteFile => SaveKind::Sqlite,
-    };
+    }
+}
+
+/// `<base>-<stamp>.<ext>`, made safe by `suggested_name`.
+pub fn file_name(base: &str, req: &BackupRequest) -> String {
     let base = if base.trim().is_empty() { "backup" } else { base };
-    suggested_name(&format!("{base}-{}", req.stamp), kind)
+    suggested_name(&format!("{base}-{}", req.stamp), save_kind(req))
 }
 
 /// The relay's port 0 of [`PREVIEW_RELAY`] shown as [`TUNNEL_PORT_PLACEHOLDER`]: MySQL's
@@ -167,7 +171,7 @@ fn show_tunnel_port(arg: OsString) -> OsString {
 
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     //! Command-level tests: a manager whose workspaces have fake browse sessions (a server
     //! version, a database list), fake tools (shell scripts printing a `--version` line, read
     //! by the real probe), a keyring that counts its reads.
@@ -194,12 +198,12 @@ mod tests {
     use crate::ssh::known_hosts::KnownHosts;
     use crate::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, SshAuth, SshSettings};
 
-    const STAMP: &str = "20261220-101500";
+    pub(crate) const STAMP: &str = "20261220-101500";
 
     #[derive(Default)]
-    struct CountingSecrets {
-        inner: MemorySecretStore,
-        gets: AtomicUsize,
+    pub(crate) struct CountingSecrets {
+        pub(crate) inner: MemorySecretStore,
+        pub(crate) gets: AtomicUsize,
     }
 
     impl SecretStore for CountingSecrets {
@@ -293,7 +297,7 @@ mod tests {
         }
     }
 
-    fn fake_tool(path: &Path, output: &str) {
+    pub(crate) fn fake_tool(path: &Path, output: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
@@ -304,16 +308,16 @@ mod tests {
         None
     }
 
-    struct Fx {
-        dir: tempfile::TempDir,
-        mgr: SessionManager,
-        secrets: Arc<CountingSecrets>,
-        state: BackupState,
+    pub(crate) struct Fx {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) mgr: SessionManager,
+        pub(crate) secrets: Arc<CountingSecrets>,
+        pub(crate) state: BackupState,
     }
 
     /// Tools: `pg16/pg_dump` 16.2, `mysql80/mysqldump` 8.0.36, `maria1011/mariadb-dump`
     /// 10.11.7, all on the scan's `PATH`; no known place (empty root).
-    fn fixture() -> Fx {
+    pub(crate) fn fixture() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let tools = dir.path().join("tools");
         fake_tool(&tools.join("pg16/pg_dump"), "pg_dump (PostgreSQL) 16.2");
@@ -361,7 +365,7 @@ mod tests {
         }
     }
 
-    fn cfg(kind: DriverKind) -> ConnectionConfig {
+    pub(crate) fn cfg(kind: DriverKind) -> ConnectionConfig {
         ConnectionConfig {
             id: "c1".into(),
             name: "test".into(),
@@ -383,7 +387,7 @@ mod tests {
         }
     }
 
-    fn insert(fx: &Fx, id: &str, config: ConnectionConfig, version: &str, tls: TlsState) {
+    pub(crate) fn insert(fx: &Fx, id: &str, config: ConnectionConfig, version: &str, tls: TlsState) {
         let browse = AnySession::Sql(Arc::new(FakeServer {
             version: version.into(),
             databases: vec!["shop".into(), "other".into()],
@@ -393,7 +397,7 @@ mod tests {
             .insert_workspace_for_tests(id, config, browse, tls, opened);
     }
 
-    fn request(format: BackupFormat) -> BackupRequest {
+    pub(crate) fn request(format: BackupFormat) -> BackupRequest {
         serde_json::from_value(serde_json::json!({
             "database": null,
             "content": "full",
