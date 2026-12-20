@@ -498,6 +498,11 @@ What these rules do not cover (say it again in a PR that touches them):
   program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
 - A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
   requests included (they share one SSH session).
+- A `relay::OneShot` that cannot accept (lasting `accept` failures, retried 50 ms to 800 ms
+  then given up) or whose driver never connects stops serving and keeps the listener
+  closed to everything until the driver drops it; the driver is told the last lasting
+  accept failure since the last connection accepted (a connection reset before it was
+  accepted is not a reason), or nothing when there was none (#549).
 - `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
   which ends every channel.
 - Windows and macOS: the check and the relay run in CI's unit tests there
