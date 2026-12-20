@@ -44,6 +44,8 @@ export interface BottomBarData {
   busy: boolean;
   /** Stops the row count: only while a count runs long (it holds the connection). */
   stopCount?: () => void;
+  /** Stops the page loading: only while it loads long (#946). Shown instead of `stopCount`. */
+  stopPage?: () => void;
   filters: {
     open: boolean;
     /** Applied filters. */
@@ -138,10 +140,15 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
   } satisfies Record<string, string>;
   const keys = (spec: string) => ariaShortcut(spec);
 
-  // The Stop of a slow count goes once the count ends: its focus moves on to Filters, the
+  // The Stop of a slow page or count goes once it ends: its focus moves on to Filters, the
   // next control, instead of falling back to the page.
   const stopFocused = useRef(false);
-  const hasStop = data?.stopCount !== undefined;
+  const stop = data?.stopPage
+    ? { onClick: data.stopPage, label: g.pageStop, hint: g.pageStopHint }
+    : data?.stopCount
+      ? { onClick: data.stopCount, label: g.countStop, hint: g.countStopHint }
+      : null;
+  const hasStop = stop !== null;
   const filtersRef = data?.filters.ref;
   useEffect(() => {
     if (hasStop || !stopFocused.current) return;
@@ -246,13 +253,13 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
           >
             {data.counter}
           </span>
-          {data.stopCount && (
+          {stop && (
             <button
               type="button"
-              aria-label={g.countStop}
-              {...tip(g.countStopHint)}
+              aria-label={stop.label}
+              {...tip(stop.hint)}
               className={`${control} absolute top-1/2 left-full ml-1.5 w-7 -translate-y-1/2 px-0`}
-              onClick={data.stopCount}
+              onClick={stop.onClick}
               onFocus={() => (stopFocused.current = true)}
               onBlur={() => (stopFocused.current = false)}
             >

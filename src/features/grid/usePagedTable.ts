@@ -21,8 +21,13 @@ export const COUNT_STOP_DELAY_MS = 500;
  */
 export type CountState = "counting" | "slow" | "done" | "cancelled" | "failed";
 
+/** A page still loading after this long offers a Stop (#946): e.g. one waiting on a lock. */
+export const PAGE_STOP_DELAY_MS = 500;
+
 /** Count ids are unique in the app: the backend finds a count to stop by its id. */
 let countIds = 0;
+/** Page ids too (`tablePageCancel`). */
+let pageIds = 0;
 
 /**
  * Stops a count. A count nobody waits for any more passes no `onError` (fire and forget:
@@ -30,6 +35,11 @@ let countIds = 0;
  */
 function stopCount(workspaceId: string, countId: string, onError?: (e: AppError) => void) {
   Promise.resolve(ipc.tableCountCancel(workspaceId, countId)).catch((e) => onError?.(toAppError(e)));
+}
+
+/** Stops a page (fire and forget unless `onError`: it may have ended meanwhile). */
+function stopPage(workspaceId: string, pageId: string, onError?: (e: AppError) => void) {
+  Promise.resolve(ipc.tablePageCancel(workspaceId, pageId)).catch((e) => onError?.(toAppError(e)));
 }
 
 const nf = new Intl.NumberFormat("en-US");
@@ -92,6 +102,12 @@ export function usePagedTable(
   /** The id of the count running now, if any. */
   const countId = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** The page has been loading for PAGE_STOP_DELAY_MS: it can be stopped. */
+  const [pageSlow, setPageSlow] = useState(false);
+  /** The id of the page loading now, if any. */
+  const pageId = useRef<string | null>(null);
+  /** Gives up the page loading now with this error (a Stop the server did not carry out). */
+  const abandonPage = useRef<((e: AppError) => void) | null>(null);
   const [error, setError] = useState<AppError | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [tick, setTick] = useState(0);
@@ -124,18 +140,52 @@ export function usePagedTable(
     // A page requested after a commit ended unlocks the tab once it settles.
     const pending = usePendingChanges.getState();
     const epoch = pending.epochOf(tabId);
+    // Every page gets an id: a slow one (a lock, a long scan) can be stopped, and one left
+    // behind (another page, sort or filter, the tab closed) is stopped so it no longer holds
+    // the browse connection the next page needs.
+    const id = `page-${++pageIds}`;
+    pageId.current = id;
+    let running = true;
     setLoading(true);
+    setPageSlow(false);
+    const slow = setTimeout(() => {
+      if (mine === seq.current) setPageSlow(true);
+    }, PAGE_STOP_DELAY_MS);
+    const ended = () => {
+      running = false;
+      clearTimeout(slow);
+      if (pageId.current === id) pageId.current = null;
+    };
+    const failed = (e: AppError) => {
+      search.current = null;
+      pending.pageSettled(tabId, epoch, false);
+      setError(e);
+      setLoading(false);
+      setPageSlow(false);
+    };
+    abandonPage.current = (e) => {
+      if (mine !== seq.current) return;
+      seq.current++;
+      ended();
+      failed(e);
+    };
     ipc
-      .tablePage(workspaceId, {
-        object,
-        limit: pageSize,
-        offset,
-        sort: sortCol && sortDir ? [sortCol, sortDir] : null,
-        filters,
-        combine,
-      })
+      .tablePage(
+        workspaceId,
+        {
+          object,
+          limit: pageSize,
+          offset,
+          sort: sortCol && sortDir ? [sortCol, sortDir] : null,
+          filters,
+          combine,
+        },
+        id,
+      )
       .then((r) => {
+        ended();
         if (mine !== seq.current) return;
+        setPageSlow(false);
         const views = useGridViews.getState();
         const v = views.getView(tabId);
         const at = (v.startOffset ?? 0) + v.page * pageSize === offset ? v.page : null;
@@ -173,14 +223,15 @@ export function usePagedTable(
         setLoading(false);
       })
       .catch((e) => {
+        ended();
         if (mine !== seq.current) return;
-        search.current = null;
-        pending.pageSettled(tabId, epoch, false);
-        setError(toAppError(e));
-        setLoading(false);
+        failed(toAppError(e));
       });
     return () => {
       seq.current++;
+      const stale = running;
+      ended();
+      if (stale) stopPage(workspaceId, id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId, object.schema, object.name, offset, sortCol, sortDir, filterKey, pageSize, tick, tabId]);
@@ -240,6 +291,19 @@ export function usePagedTable(
     // count the user moved on from, or that ended meanwhile, is dropped).
     stopCount(workspaceId, id, (e) => {
       if (mine === countSeq.current && countId.current === id) setCountStopError(e);
+    });
+  }, [workspaceId]);
+
+  /**
+   * The Stop of a slow page: it ends as an error of kind `cancelled`. A Stop the server did
+   * not carry out in time gives the page up with that error (the backend rebuilds the browse
+   * connection for the next page).
+   */
+  const cancelPage = useCallback(() => {
+    const id = pageId.current;
+    if (id === null) return;
+    stopPage(workspaceId, id, (e) => {
+      if (pageId.current === id) abandonPage.current?.(e);
     });
   }, [workspaceId]);
 
@@ -373,6 +437,9 @@ export function usePagedTable(
     reload,
     retry,
     loading,
+    /** The page has been loading for a while: `cancelPage` stops it. */
+    pageSlow,
+    cancelPage,
     error,
     elapsedMs,
   };

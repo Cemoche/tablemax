@@ -146,8 +146,19 @@ export const schemasList = (workspaceId: string) =>
 export const objectsList = (workspaceId: string, schema: string | null) =>
   invoke<DbObject[]>("objects_list", { workspaceId, schema });
 
-export const tablePage = (workspaceId: string, request: PageRequest) =>
-  invoke<ResultSet>("table_page", { workspaceId, request });
+/**
+ * One page of a table. With a `pageId` (unique in the app), `tablePageCancel` can stop it:
+ * it then rejects with `cancelled`.
+ */
+export const tablePage = (workspaceId: string, request: PageRequest, pageId?: string) =>
+  invoke<ResultSet>("table_page", { workspaceId, request, pageId });
+
+/**
+ * Stops the page started with `pageId` (no-op once it ended): its statement is interrupted
+ * on the browse connection, which is kept when the server confirms and rebuilt when not.
+ */
+export const tablePageCancel = (workspaceId: string, pageId: string) =>
+  invoke<void>("table_page_cancel", { workspaceId, pageId });
 
 /**
  * Above the exact count threshold (a setting) the count is an estimate; with filters it

@@ -209,10 +209,10 @@ test("the page size comes from the settings (request and range label)", async ()
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 900 });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("1–50 of 900 rows"));
-  expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 }));
+  expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 }), expect.any(String));
   await userEvent.click(screen.getByRole("button", { name: "Next page" }));
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("51–100 of 900 rows"));
-  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 50 }));
+  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 50 }), expect.any(String));
 });
 
 test("a new page size is adopted at page 0 when nothing is pending", async () => {
@@ -225,7 +225,7 @@ test("a new page size is adopted at page 0 when nothing is pending", async () =>
   vi.mocked(ipc.tablePage).mockClear();
   act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 100 } }));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100, offset: 0 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100, offset: 0 }), expect.any(String)),
   );
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   expect(useGridViews.getState().getView("t1").page).toBe(0);
@@ -243,7 +243,7 @@ test("a new page size waits for pending changes to be discarded", async () => {
   expect(screen.getByTestId("footer-range")).toHaveTextContent("1–300 of 900 rows");
   discard();
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100, offset: 0 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100, offset: 0 }), expect.any(String)),
   );
 });
 
@@ -261,11 +261,11 @@ test("a latched page size survives a tab remount while changes are pending, unti
   vi.mocked(ipc.tablePage).mockClear();
   render(ui);
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("301–600 of 900 rows"));
-  expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ limit: 300, offset: 300 }));
+  expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ limit: 300, offset: 300 }), expect.any(String));
   expect(ipc.tablePage).not.toHaveBeenCalledWith("w1", expect.objectContaining({ limit: 50 }));
   discard();
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 }), expect.any(String)),
   );
 });
 
@@ -727,7 +727,7 @@ test("the filter bar reloads page 0 filtered and a capped count shows 500,000+",
   await userEvent.type(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) }), "x{Enter}");
   const filters = [{ column: "note", op: "contains", values: ["x"] }];
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, filters })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, filters }), expect.any(String)),
   );
   expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and", expect.any(String));
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("1–3 of 500,000+ rows"));
@@ -744,13 +744,13 @@ test("applied filters survive a tab switch (the tab is unmounted, then shown aga
   await userEvent.selectOptions(screen.getByRole("combobox", { name: strings.filters.columnLabel(1) }), "note");
   await userEvent.type(screen.getByRole("textbox", { name: strings.filters.valueLabel(1) }), "note 1{Enter}");
   const filters = [{ column: "note", op: "eq", values: ["note 1"] }];
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters }), expect.any(String)));
   first.unmount();
   vi.mocked(ipc.tablePage).mockClear();
   vi.mocked(ipc.tableCount).mockClear();
   render(ui);
   // The rows and the count come back filtered; the bar is open with the applied row.
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ offset: 0, filters })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledWith("w1", expect.objectContaining({ offset: 0, filters }), expect.any(String)));
   expect(ipc.tablePage).not.toHaveBeenCalledWith("w1", expect.objectContaining({ filters: [] }));
   expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, filters, "and", expect.any(String));
   expect(screen.getByRole("button", { name: strings.filters.button(1) })).toBeInTheDocument();
@@ -806,7 +806,7 @@ test("apply_all_and_or: Apply All with OR reaches the page and the count", async
   await userEvent.click(screen.getByRole("button", { name: strings.filters.combineButton(strings.filters.combineAnd) }));
   await userEvent.click(screen.getByRole("menuitemradio", { name: strings.filters.applyAllWith(strings.filters.combineOr) }));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters: two, combine: "or" })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters: two, combine: "or" }), expect.any(String)),
   );
   expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, two, "or", expect.any(String));
   // A quick filter from the cell menu would widen an OR: it replaces the filters.
@@ -897,7 +897,7 @@ test("Ctrl+click on a foreign key opens the referenced row in the same tab", asy
       sort: null,
       filters,
       combine: "and",
-    }),
+    }, expect.any(String)),
   );
   expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", ordersRef, filters, "and", expect.any(String));
   expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", ordersRef, false);
@@ -927,7 +927,7 @@ test("a composite foreign key filters on every referenced column (menu entry)", 
           { column: "order_ref", op: "eq", values: ["42"] },
           { column: "line_no", op: "eq", values: ["1"] },
         ],
-      }),
+      }), expect.any(String),
     ),
   );
 });
@@ -2143,7 +2143,7 @@ test("keyboard_sort: the cell menu (its key opens it from the grid) sorts by the
   await userEvent.click(dir(strings.grid.menu.sortDesc("note")));
   expect(useGridViews.getState().getView("t1").sort).toEqual(["note", "desc"]);
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ sort: ["note", "desc"] })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ sort: ["note", "desc"] }), expect.any(String)),
   );
   await waitFor(() => expect(grid?.sort).toEqual(["note", "desc"]));
   // From another column: that column's entries, none checked, no Remove sort.
@@ -2473,17 +2473,17 @@ test("page_popover_offset_limit: Go loads that offset and limit; the grid's Ctrl
   await userEvent.clear(screen.getByRole("textbox", { name: p.limit }));
   await userEvent.type(screen.getByRole("textbox", { name: p.limit }), "100{Enter}");
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 }), expect.any(String)),
   );
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("251–350 of 900 rows"));
   act(() => grid!.onPageKey!("next"));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 350, limit: 100 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 350, limit: 100 }), expect.any(String)),
   );
   await waitFor(() => expect(screen.getByTestId("footer-range")).toHaveTextContent("351–450"));
   act(() => grid!.onPageKey!("previous"));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 }), expect.any(String)),
   );
 });
 
@@ -2492,26 +2492,26 @@ test("back_to_setting: the page popover's Reset limit gives the tab the page siz
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 900 });
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 200 } });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 200 })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 200 }), expect.any(String)));
   const p = strings.grid.pagePopover;
   await userEvent.click(screen.getByRole("button", { name: strings.grid.pageSettings }));
   // The tab follows the setting: nothing to reset.
   expect(screen.queryByRole("button", { name: p.resetLimit(200) })).toBeNull();
   await userEvent.clear(screen.getByRole("textbox", { name: p.limit }));
   await userEvent.type(screen.getByRole("textbox", { name: p.limit }), "100{Enter}");
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100 })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 100 }), expect.any(String)));
   await userEvent.click(screen.getByRole("button", { name: strings.grid.pageSettings }));
   await userEvent.clear(screen.getByRole("textbox", { name: p.offset }));
   await userEvent.type(screen.getByRole("textbox", { name: p.offset }), "50");
   await userEvent.click(screen.getByRole("button", { name: p.resetLimit(200) }));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 50, limit: 200 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 50, limit: 200 }), expect.any(String)),
   );
   expect(useGridViews.getState().getView("t1").limit).toBeUndefined();
   // Back on the setting: a new setting is followed again.
   act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 400 } }));
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, limit: 400 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0, limit: 400 }), expect.any(String)),
   );
 });
 
@@ -2666,7 +2666,7 @@ test("a structure draft leaves the filter bar free (spec D3)", async () => {
   await waitFor(() =>
     expect(ipc.tablePage).toHaveBeenLastCalledWith(
       "w1",
-      expect.objectContaining({ filters: [expect.objectContaining({ column: "id", values: ["1"] })] }),
+      expect.objectContaining({ filters: [expect.objectContaining({ column: "id", values: ["1"] })] }), expect.any(String),
     ),
   );
   expect(useGridViews.getState().getView("t1").filters).toHaveLength(1);
@@ -3007,7 +3007,7 @@ test("a renamed table is read from the database under its new name, not from the
   await waitFor(() => expect(theTab()).toMatchObject({ object: renamed, title: "lines" }));
   await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", renamed, true));
   expect(vi.mocked(ipc.tableInfo).mock.calls.filter((call) => call[1].name === "lines" && call[2] === false)).toEqual([]);
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ object: renamed })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ object: renamed }), expect.any(String)));
 });
 
 // ---- Read-only by the engine (ClickHouse: `gridEditing` off), plan Task 13 ----
@@ -3355,6 +3355,23 @@ test("export_current_page_only_once_loaded: no Current page… after a failed lo
   act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
   expect(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeInTheDocument();
   expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportPageLabel })).toBeNull();
+});
+
+test("page_cancel: a slow page is stopped from the footer; the grid says loading stopped and Retry loads it (#946)", async () => {
+  let fail!: (e: unknown) => void;
+  vi.mocked(ipc.tablePage).mockImplementationOnce(() => new Promise((_, r) => (fail = r)));
+  vi.mocked(ipc.tablePageCancel).mockImplementation(async () => fail({ kind: "cancelled", message: "page cancelled" }));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await userEvent.click(await screen.findByRole("button", { name: strings.grid.pageStop }, { timeout: 2000 }));
+  expect(ipc.tablePageCancel).toHaveBeenCalledWith("w1", vi.mocked(ipc.tablePage).mock.calls[0][2]);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(strings.grid.pageStopped);
+  expect(alert).not.toHaveTextContent("page cancelled");
+  expect(screen.queryByRole("button", { name: strings.grid.pageStop })).toBeNull();
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  await userEvent.click(within(alert).getByRole("button", { name: strings.grid.retry }));
+  await waitFor(() => expect(screen.queryByText(strings.grid.pageStopped)).toBeNull());
 });
 
 test("export_request_before_mount_does_not_fire: only a request made while the tab is shown opens the window", async () => {

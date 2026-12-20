@@ -651,8 +651,10 @@ function TableDataView({
           {t.error && (
             <div role="alert" className="flex items-center gap-3 border-b border-border p-3 text-danger-text">
               <div className="min-w-0 flex-1">
-                <p className="font-semibold">{strings.grid.loadFailed}</p>
-                <p className="break-words">{t.error.message}</p>
+                <p className="font-semibold">
+                  {t.error.kind === "cancelled" ? strings.grid.pageStopped : strings.grid.loadFailed}
+                </p>
+                {t.error.kind !== "cancelled" && <p className="break-words">{t.error.message}</p>}
                 {t.error.kind === "connectionLost" && (
                   <p className="text-muted">{strings.grid.reopenHint}</p>
                 )}
@@ -808,6 +810,7 @@ function TableDataView({
                           : strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, t.filters.length > 0)),
                 busy: t.loading || e.committing,
                 stopCount: t.countState === "slow" ? t.cancelCount : undefined,
+                stopPage: t.loading && t.pageSlow ? t.cancelPage : undefined,
                 filters: {
                   open: filtersOpen,
                   count: t.filters.length,

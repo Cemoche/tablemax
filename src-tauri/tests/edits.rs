@@ -2351,6 +2351,116 @@ async fn stopping_a_count_queued_behind_a_commit_leaves_the_commit_alone() {
     }
 }
 
+/// A grid page blocked by a lock another connection holds (#946) is stopped by its id
+/// (`table_page_cancel`): it fails with `Cancelled` within a second, the browse connection
+/// stays the same and usable, and once the lock is released the next page passes. A cancel
+/// after the page ended (stale) does nothing to the next page. PostgreSQL: an `ACCESS
+/// EXCLUSIVE` table lock in an open transaction; MySQL / MariaDB: `LOCK TABLES … WRITE` (a
+/// plain InnoDB read waits on no row lock, only on the table's metadata lock); SQLite has
+/// no lock wait (`busy_timeout` 0), so its page is a long statement, stopped by interrupt.
+#[tokio::test]
+async fn grid_page_blocked_by_a_lock_is_cancellable() {
+    for fx in all_fixtures().await {
+        let t = fx.q("pg_lock");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)"))
+            .await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)"))
+            .await;
+        let k = fx.kind;
+        let obj = fx.obj("pg_lock");
+        // The table's metadata is read (and cached) before anything is locked.
+        assert_eq!(fx.page("pg_lock").await.rows.len(), 2, "{k:?}");
+        let browse_before = fx.mgr.browse(&fx.ws).await.unwrap();
+        let mut filters = vec![];
+        match fx.d() {
+            Dialect::Postgres => {
+                fx.run("BEGIN").await;
+                fx.run(&format!("LOCK TABLE {t} IN ACCESS EXCLUSIVE MODE")).await;
+            }
+            Dialect::MySql => fx.run(&format!("LOCK TABLES {t} WRITE")).await,
+            _ => filters.push(Filter {
+                column: None,
+                op: FilterOp::Raw,
+                values: vec![
+                    "(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                     WHERE x < 1000000000) SELECT count(*) FROM c) > 0"
+                        .into(),
+                ],
+            }),
+        }
+        let req = PageRequest {
+            object: obj.clone(),
+            limit: 300,
+            offset: 0,
+            sort: None,
+            filters,
+            combine: FilterCombine::And,
+        };
+        let page = {
+            let (mgr, ws, req) = (fx.mgr.clone(), fx.ws.clone(), req.clone());
+            tokio::spawn(async move { mgr.table_page_with_id(&ws, &req, Some("p1")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waited = !page.is_finished();
+        let started = std::time::Instant::now();
+        let cancelled = tokio::time::timeout(WAIT, fx.mgr.table_page_cancel(&fx.ws, "p1")).await;
+        let res = tokio::time::timeout(WAIT, page).await;
+        let took = started.elapsed();
+        // Released before asserting: a failure leaves no lock behind.
+        match fx.d() {
+            Dialect::Postgres => fx.run("ROLLBACK").await,
+            Dialect::MySql => fx.run("UNLOCK TABLES").await,
+            _ => {}
+        }
+        assert!(waited, "{k:?}: the page must wait for the lock");
+        cancelled
+            .expect("cancel must return")
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let res = res.expect("the cancelled page must end").unwrap();
+        assert_eq!(res.unwrap_err().kind, ErrorKind::Cancelled, "{k:?}");
+        assert!(took < Duration::from_secs(1), "{k:?}: {took:?}");
+        // The same browse connection, still usable: the next page passes.
+        let browse_after = fx.mgr.browse(&fx.ws).await.unwrap();
+        assert!(Arc::ptr_eq(&browse_before, &browse_after), "{k:?}: browse rebuilt");
+        let next = fx
+            .mgr
+            .table_page_with_id(&fx.ws, &PageRequest { filters: vec![], ..req.clone() }, Some("p2"))
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert_eq!(next.result.rows.len(), 2, "{k:?}");
+        // A stale cancel (its page ended) hits nothing.
+        fx.mgr.table_page_cancel(&fx.ws, "p2").await.unwrap();
+        assert_eq!(fx.page("pg_lock").await.rows.len(), 2, "{k:?}");
+    }
+}
+
+/// A page whose cancel overtook it (two commands, the cancel arrived first) fails at once
+/// with `Cancelled`; another id is not touched.
+#[tokio::test]
+async fn a_page_cancelled_before_it_starts_does_not_run() {
+    for fx in all_fixtures().await {
+        let t = fx.q("early");
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1)")).await;
+        let k = fx.kind;
+        let req = PageRequest {
+            object: fx.obj("early"),
+            limit: 300,
+            offset: 0,
+            sort: None,
+            filters: vec![],
+            combine: FilterCombine::And,
+        };
+        fx.mgr.table_page_cancel(&fx.ws, "e1").await.unwrap();
+        let e = fx.mgr.table_page_with_id(&fx.ws, &req, Some("e1")).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{k:?}");
+        // Forgotten once used: the same id runs next time; others are not touched.
+        let rows = |r: tablemax_lib::driver::query::TablePage| r.result.rows.len();
+        assert_eq!(rows(fx.mgr.table_page_with_id(&fx.ws, &req, Some("e1")).await.unwrap()), 1, "{k:?}");
+        assert_eq!(rows(fx.mgr.table_page_with_id(&fx.ws, &req, Some("e2")).await.unwrap()), 1, "{k:?}");
+    }
+}
+
 /// `CREATE TABLE <name> (k <ty> PRIMARY KEY, v varchar(10))` with one row per literal
 /// (`v` = `r<i>`); updates then deletes the row `r<target>` by the key loaded from the
 /// page, checking no neighbour is touched.

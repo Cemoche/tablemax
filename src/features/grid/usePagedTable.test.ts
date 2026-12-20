@@ -4,7 +4,7 @@ import * as ipc from "../../lib/ipc";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { COUNT_STOP_DELAY_MS, formatRowCount, pastEndProbe, usePagedTable } from "./usePagedTable";
+import { COUNT_STOP_DELAY_MS, PAGE_STOP_DELAY_MS, formatRowCount, pastEndProbe, usePagedTable } from "./usePagedTable";
 
 vi.mock("../../lib/ipc");
 
@@ -56,7 +56,7 @@ test("sort cycles asc, desc, none and resets page", async () => {
     sort: ["name", "asc"],
     filters: [],
     combine: "and",
-  });
+  }, expect.any(String));
   // Unfiltered: the engine's estimate or a capped exact count, nothing to stop (no id).
   expect(ipc.tableCount).toHaveBeenCalledWith("w1", obj, [], "and", undefined);
 });
@@ -70,7 +70,7 @@ test("paging bounds and page count", async () => {
   act(() => result.current.nextPage());
   act(() => result.current.nextPage());
   expect(result.current.page).toBe(2);
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 600 })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 600 }), expect.any(String)));
 });
 
 const offsets = () => vi.mocked(ipc.tablePage).mock.calls.map(([, req]) => req.offset);
@@ -225,7 +225,7 @@ test("Retry after a failed load asks for the same page again, even with changes 
   act(() => result.current.retry());
   await waitFor(() => expect(result.current.error).toBeNull());
   expect(result.current.result?.rows).toHaveLength(3);
-  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0 }));
+  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 0 }), expect.any(String));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
 });
 
@@ -392,7 +392,7 @@ test("changed filters restart at page 0 and go to tablePage and tableCount", asy
     sort: null,
     filters,
     combine: "and",
-  });
+  }, expect.any(String));
   expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "and", expect.any(String));
   expect(useGridViews.getState().getView("t1").filters).toEqual(filters);
 });
@@ -479,7 +479,7 @@ test("apply_all_and_or: filters joined by OR go to tablePage and tableCount, kep
   });
   expect(result.current.combine).toBe("or");
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters, combine: "or" })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ filters, combine: "or" }), expect.any(String)),
   );
   expect(ipc.tableCount).toHaveBeenLastCalledWith("w1", obj, filters, "or", expect.any(String));
   expect(useGridViews.getState().getView("t1").combine).toBe("or");
@@ -505,7 +505,7 @@ test("page_popover_offset_limit: goTo sets the offset and the limit; paging step
   expect(result.current.offset).toBe(250);
   expect(result.current.pageSize).toBe(100);
   await waitFor(() =>
-    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 })),
+    expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ offset: 250, limit: 100 }), expect.any(String)),
   );
   expect(result.current.hasPrev).toBe(true);
   act(() => result.current.nextPage());
@@ -544,7 +544,7 @@ test("a limit chosen in the page popover outlives a new page size setting", asyn
   rerender({ size: 500 });
   await act(async () => {});
   expect(result.current.pageSize).toBe(25);
-  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 25 }));
+  expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 25 }), expect.any(String));
 });
 
 test("goTo is refused while changes are pending, and invalid numbers change nothing", async () => {
@@ -590,7 +590,7 @@ test("a structure draft leaves the page size and the past-the-end check free (sp
   // A new page size setting is adopted.
   rerender({ size: 50 });
   await waitFor(() => expect(result.current.pageSize).toBe(50));
-  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 })));
+  await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 }), expect.any(String)));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
 });
 
@@ -628,4 +628,71 @@ test("count_cancel: a failed Stop answering after the user moved on is dropped (
   });
   await act(async () => refuse({ kind: "connection", message: "late refusal" }));
   expect(result.current.countStopError).toBeNull();
+});
+
+/** Pages that run until `tablePageCancel` stops them (then `cancelled`, like the backend). */
+function pagesUntilCancelled() {
+  const fails = new Map<string, (e: unknown) => void>();
+  vi.mocked(ipc.tablePage).mockImplementation((_w, _req, id) => new Promise((_, r) => fails.set(id ?? "", r)));
+  vi.mocked(ipc.tablePageCancel).mockImplementation(async (_w, id) => {
+    fails.get(id)?.({ kind: "cancelled", message: "page cancelled" });
+  });
+}
+const lastPageId = () => vi.mocked(ipc.tablePage).mock.lastCall?.[2];
+
+test("page_cancel: a page still loading after a moment can be stopped; it ends as cancelled and Retry loads it again (#946)", async () => {
+  pagesUntilCancelled();
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  expect(result.current.loading).toBe(true);
+  // A quick page never shows a Stop: only one still loading after PAGE_STOP_DELAY_MS.
+  expect(result.current.pageSlow).toBe(false);
+  await waitFor(() => expect(result.current.pageSlow).toBe(true), { timeout: PAGE_STOP_DELAY_MS + 1000 });
+  const id = lastPageId();
+  expect(id).toEqual(expect.any(String));
+  act(() => result.current.cancelPage());
+  expect(ipc.tablePageCancel).toHaveBeenCalledWith("w1", id);
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.error?.kind).toBe("cancelled");
+  expect(result.current.pageSlow).toBe(false);
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(3));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.result?.rows).toHaveLength(3));
+  expect(result.current.error).toBeNull();
+  expect(lastPageId()).not.toBe(id);
+});
+
+test("page_cancel: a page left loading by a page change or an unmount is stopped; a finished one is not", async () => {
+  pagesUntilCancelled();
+  const { result, unmount } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  const first = lastPageId();
+  act(() => result.current.setSort("id"));
+  expect(ipc.tablePageCancel).toHaveBeenCalledWith("w1", first);
+  const second = lastPageId();
+  expect(second).not.toBe(first);
+  // The stale page's Cancelled does not reach the new one.
+  expect(result.current.loading).toBe(true);
+  expect(result.current.error).toBeNull();
+  unmount();
+  expect(ipc.tablePageCancel).toHaveBeenLastCalledWith("w1", second);
+  expect(ipc.tablePageCancel).toHaveBeenCalledTimes(2);
+
+  vi.mocked(ipc.tablePageCancel).mockClear();
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(3));
+  const done = renderHook(() => usePagedTable("w1", obj, "t2", 300));
+  await waitFor(() => expect(done.result.current.loading).toBe(false));
+  done.unmount();
+  expect(ipc.tablePageCancel).not.toHaveBeenCalled();
+});
+
+test("page_cancel: a Stop the server did not carry out gives the page up with its error; a late answer is dropped", async () => {
+  let answer!: (r: ResultSet) => void;
+  vi.mocked(ipc.tablePage).mockImplementation(() => new Promise((r) => (answer = r)));
+  vi.mocked(ipc.tablePageCancel).mockRejectedValue({ kind: "connection", message: "cancel timed out" });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  act(() => result.current.cancelPage());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.error).toEqual({ kind: "connection", message: "cancel timed out" });
+  act(() => answer(rs(3)));
+  await new Promise((r) => setTimeout(r, 50));
+  expect(result.current.result).toBeNull();
 });

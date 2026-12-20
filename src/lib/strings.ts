@@ -1194,6 +1194,11 @@ export const strings = {
     countStopHint: "Stop counting the rows",
     /** The counter after a stopped count: the range, of at least the rows seen so far. */
     countCancelled: (range: string) => `${range}, count cancelled`,
+    /** The button next to the counter while a page loads long (e.g. waiting on a lock, #946). */
+    pageStop: "Stop loading",
+    pageStopHint: "Stop loading the page",
+    /** Title of the grid's message after a stopped page (Retry loads it again). */
+    pageStopped: "Loading stopped",
     /** The counter after a Stop the server did not carry out: the count may still run there. */
     countStillRunning: (range: string, why: string) => `${range}, count still running: ${why}`,
   },

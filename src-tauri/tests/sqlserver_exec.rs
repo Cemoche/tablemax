@@ -507,6 +507,69 @@ async fn cancel_in_a_transaction_while_streaming_rows() {
     }
 }
 
+/// A grid page blocked by a row lock another connection holds (#946): the page the manager
+/// builds, run as `table_page_with_id` runs it (`query_cancellable`), is stopped by its own
+/// cancel (an attention) within a second; the session stays usable, a cancel sent after the
+/// page ended reaches nothing, and once the lock is released the next page passes. Grid
+/// pages have no lock timeout here (`SET LOCK_TIMEOUT -1`).
+#[tokio::test]
+async fn grid_page_blocked_by_a_lock_is_cancellable() {
+    use tablemax_lib::driver::cancel::StatementCancel;
+    use tablemax_lib::driver::query::{FilterCombine, build_page};
+    use tablemax_lib::driver::{Dialect, ObjectRef, PageRequest};
+
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut schema = Schema::new(url).await;
+        schema.run("CREATE TABLE $s.t (id int PRIMARY KEY, v int); INSERT INTO $s.t VALUES (1, 1), (2, 2);").await;
+        let s = connect(&params(url)).await;
+        let obj = ObjectRef {
+            schema: Some(schema.name.clone()),
+            name: "t".into(),
+        };
+        let info = s.table_info(&obj).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let req = PageRequest {
+            object: obj,
+            limit: 300,
+            offset: 0,
+            sort: None,
+            filters: vec![],
+            combine: FilterCombine::And,
+        };
+        let page = build_page(Dialect::SqlServer, &info, &req).unwrap();
+        // Someone else holds row 1.
+        let mut other = raw(url).await;
+        run(&mut other, &format!("BEGIN TRAN; UPDATE [{}].t SET v = 10 WHERE id = 1;", schema.name)).await;
+
+        let cancel = StatementCancel::default();
+        let running = {
+            let (s, page, cancel) = (s.clone(), page.clone(), cancel.clone());
+            tokio::spawn(async move { s.query_cancellable(&page, &cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let waited = !running.is_finished();
+        let started = Instant::now();
+        cancel.request();
+        cancel.send().await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(10), running).await;
+        let took = started.elapsed();
+        run(&mut other, "ROLLBACK").await;
+        assert!(waited, "the page must wait for the lock");
+        let e = res.expect("the cancelled page must end").unwrap().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(!s.is_lost());
+        // A stale cancel (its page ended) reaches nothing; the next page passes.
+        cancel.send().await.unwrap();
+        let next = StatementCancel::default();
+        let rs = s.query_cancellable(&page, &next).await.unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(rs.rows.len(), 2);
+        assert_eq!(rs.rows[0][1], CellValue::Int(1));
+        s.close().await.unwrap();
+        schema.drop_all().await;
+    }
+}
+
 #[tokio::test]
 async fn stale_cancel_is_ignored() {
     let Some(urls) = mssql_urls() else { return };
