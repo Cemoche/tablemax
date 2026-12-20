@@ -45,7 +45,7 @@ const press = (init: KeyboardEventInit) =>
 beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false });
   useConnections.setState({ items: [{ id: "c1", name: "Mongo", kind: "mongoDb" } as ConnectionConfig] });
   useDocumentTabs.setState({ tabs: {}, queries: {} });
 });

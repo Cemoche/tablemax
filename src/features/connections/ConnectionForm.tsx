@@ -105,12 +105,6 @@ interface Props {
   /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
   redis?: boolean;
   /**
-   * ClickHouse is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=clickhouse`,
-   * plan ClickHouse step 1 Task 12). Off (also while the app has not read its flags yet), a
-   * saved ClickHouse connection shows why it cannot be tested, saved or opened.
-   */
-  clickhouse?: boolean;
-  /**
    * Counts the requests to focus the CA… button ("Provide the CA certificate" after a refused
    * certificate on Connect, #588): each new value focuses it.
    */
@@ -188,7 +182,6 @@ export function ConnectionForm({
   active = true,
   sqlserver = false,
   redis = false,
-  clickhouse = false,
   caFocusRequest,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
@@ -320,12 +313,6 @@ export function ConnectionForm({
   const isMongo = cfg.kind === "mongoDb";
   const isRedis = cfg.kind === "redis";
   const isClickHouse = cfg.kind === "clickHouse";
-  /**
-   * A ClickHouse connection while its experimental flag is off (or not read yet): said under
-   * the driver, and it holds Test, Save and Connect (the backend would refuse them), so the
-   * connection is never saved as another engine behind the user's back.
-   */
-  const clickHouseOff = isClickHouse && !clickhouse;
   // The URI field states the TLS mode, as a URL import does; a password typed in it is
   // offered for the keyring (spec mongodb §3), so "Ask each time" switches to the keyring.
   const mongoUri = useMongoUri(
@@ -348,21 +335,19 @@ export function ConnectionForm({
    * MongoDB URI that cannot be used (refused options, not valid), a Redis database or key
    * separator the backend would refuse.
    */
-  const blocked = clickHouseOff ? strings.clickHouseForm.flagOff : isMongo ? mongoUri.error : redisProblem(cfg);
+  const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
-  // The experimental engines, each while its flag is on: SQL Server (#327) and ClickHouse after
-  // the other SQL engines, then MongoDB (in every build since #76) and Redis. A saved
-  // connection of an experimental engine keeps its driver in the list without the flag; a
-  // saved ClickHouse one keeps it even once switched to another driver, so that the switch
-  // can be undone.
+  // SQL Server (#327, while its flag is on) after the other SQL engines, then ClickHouse (in
+  // every build since #367), MongoDB (since #76) and Redis (while its flag is on). A saved
+  // connection of an experimental engine keeps its driver in the list without the flag.
   const offered: DriverKind[] = [
     ...DRIVERS,
     ...(sqlserver || isSqlServer ? (["sqlServer"] as const) : []),
-    ...(clickhouse || isClickHouse || baseline.kind === "clickHouse" ? (["clickHouse"] as const) : []),
+    "clickHouse",
     "mongoDb",
     ...(redis || isRedis ? (["redis"] as const) : []),
   ];
@@ -616,7 +601,7 @@ export function ConnectionForm({
   // `text` was a URL (the event's own insertion is then prevented).
   const takeUrl = (text: string): boolean => {
     if (!looksLikeUrl(text)) return false;
-    const parsed = importConnectionUrl(text, { sqlserver, redis, clickhouse });
+    const parsed = importConnectionUrl(text, { sqlserver, redis });
     if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit, parsed.ok.warnings);
     else say("error", parsed.error);
     return true;
@@ -721,7 +706,6 @@ export function ConnectionForm({
             ref={isExisting ? undefined : (el) => void (firstField.current = el)}
             className={fieldClass}
             value={cfg.kind}
-            aria-describedby={clickHouseOff ? "cf-driver-off" : undefined}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
             {offered.map((k) => (
@@ -731,14 +715,6 @@ export function ConnectionForm({
             ))}
           </select>
         </div>
-        {clickHouseOff && (
-          <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
-            <span />
-            <p id="cf-driver-off" role="note" className="text-sm text-warning">
-              {strings.clickHouseForm.flagOff}
-            </p>
-          </div>
-        )}
 
         <div data-form-row="" className={rowClass}>
           <label htmlFor="cf-name" className={labelClass}>
@@ -1022,7 +998,6 @@ export function ConnectionForm({
         <UrlImportDialog
           sqlserver={sqlserver}
           redis={redis}
-          clickhouse={clickhouse}
           onCancel={closeUrlDialog}
           onResult={onUrlResult}
         />

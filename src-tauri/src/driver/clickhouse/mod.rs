@@ -1,4 +1,4 @@
-//! ClickHouse driver (experimental, `TABLEMAX_EXPERIMENTAL=clickhouse`): the server's HTTP
+//! ClickHouse driver (in every build since #367, no flag): the server's HTTP
 //! interface, read only in the grid, writes through the SQL editor. Plan
 //! `docs/superpowers/plans/2026-12-08-tablemax-clickhouse-01.md`; each module below is
 //! filled by its own task of that plan.

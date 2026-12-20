@@ -972,10 +972,7 @@ pub async fn connect_with(
             // that awaits a connect (the manager's tests overflowed their stack).
             Box::pin(sqlserver::connect_sqlserver(params)).await
         }
-        DriverKind::ClickHouse => {
-            crate::flags::ensure_clickhouse_enabled(flags.clickhouse)?;
-            clickhouse::connect_clickhouse(params).await
-        }
+        DriverKind::ClickHouse => clickhouse::connect_clickhouse(params).await,
     }?;
     Ok(AnySession::Sql(session))
 }
@@ -1063,7 +1060,6 @@ mod tests {
         // The other flags do not open it.
         let others = crate::flags::AppFlags {
             redis: true,
-            clickhouse: true,
             ..off
         };
         let err = connect_with(&params, others)
@@ -1134,51 +1130,26 @@ mod tests {
         }
     }
 
-    /// With the `clickhouse` flag off, `connect_with` refuses before the driver sees the
-    /// parameters, whatever the other flags say. The flags are given, not read from the
-    /// environment (CI runs with the flag on). `Invalid`, no panic, nothing dialed
-    /// (nothing listens on port 1: trying would be a `Connection` error), no secret in
-    /// the message.
+    /// ClickHouse needs no flag (#367): `connect_with` reaches the driver, which dials,
+    /// whatever the flags say. Nothing listens on port 1: a `Connection` error, no panic, no
+    /// secret in the message.
     #[tokio::test]
-    async fn connect_clickhouse_refused_when_flag_off() {
+    async fn clickhouse_connect_needs_no_flag() {
+        crate::driver::tls::install_crypto_provider();
         let params = clickhouse_params();
         let off = crate::flags::AppFlags::default();
         let others = crate::flags::AppFlags {
             sqlserver: true,
             redis: true,
-            ..off
         };
         for flags in [off, others] {
             let err = connect_with(&params, flags)
                 .await
                 .err()
-                .expect("the clickhouse flag is off");
-            assert_eq!(err.kind, ErrorKind::Invalid);
-            assert_eq!(
-                err.message,
-                "ClickHouse support is experimental and switched off; \
-                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
-            );
+                .expect("nothing listens on port 1");
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
             assert!(!err.message.contains("s3cret-value"));
         }
-    }
-
-    /// With the flag on, connecting reaches the driver, which dials: nothing listens on
-    /// port 1, so a `Connection` error, no panic, no secret in the message.
-    #[tokio::test]
-    async fn connect_clickhouse_dials_with_the_flag() {
-        crate::driver::tls::install_crypto_provider();
-        let params = clickhouse_params();
-        let on = crate::flags::AppFlags {
-            clickhouse: true,
-            ..Default::default()
-        };
-        let err = connect_with(&params, on)
-            .await
-            .err()
-            .expect("nothing listens on port 1");
-        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
-        assert!(!err.message.contains("s3cret-value"));
     }
 
     /// Every driver kind, by an exhaustive match: a new `DriverKind` does not compile here

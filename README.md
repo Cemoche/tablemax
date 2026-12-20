@@ -744,6 +744,81 @@ definition view; DDL of a table does not cover everything a server can hold (the
 another session's lock cannot be cancelled (#946). The licence of the test image (Microsoft's
 Developer edition) allows development and tests only.
 
+## ClickHouse
+
+TableMax reads ClickHouse (checked on 25.8 LTS) in the grid and runs any statement in the SQL
+tab. It is in every build; the manual check is `docs/notes/clickhouse-01-manual-check.md`.
+
+**Connecting.** TableMax speaks ClickHouse's **HTTP interface**: port 8123 (8443 with TLS, the
+port follows the SSL mode while you have not changed it). The native protocol (9000, 9440) is
+not used and the form says so. User empty means `default`; an empty Database means the user's
+default database; the password lives in the keyring, is asked each time, or is empty. URLs are
+`clickhouse://user@host:port/database?sslmode=…` (never a password; other parameters, such as a
+server setting, are dropped with a warning). The test stack is HTTP on `127.0.0.1:18123`, HTTPS
+on `18443`, users `tablemax` and `reader`.
+
+**TLS.** Modes **Disable**, **Require** (encrypted, certificate not checked), **Verify CA**
+and **Verify-full** (system roots or **CA…**, which may hold several certificates), and a
+client certificate. There is no **Prefer** (HTTP and HTTPS are two ports); a URL asking for it
+is read as Disable. Without TLS the password crosses the network in clear text (a request
+header): the form warns about it. Default: Verify-full for a remote host, Disable for a local
+one or behind SSH.
+
+**SSH.** A tunnel works like for the other engines and nothing listens on your machine; Verify-full
+still checks the server's own name through the tunnel.
+
+**Browsing.** Databases take the role of schemas (system databases included). Under one:
+**Tables** (every storage engine, `Distributed`, `Merge`, `Buffer`...) and **Views** (views,
+materialized views and dictionaries; the `.inner` tables of a materialized view are hidden).
+`Ctrl+P` and the completion catalog list them like the other engines. The grid never reads a
+stream engine (Kafka, RabbitMQ, NATS, FileLog...): opening one shows the server's error and
+consumes no message.
+
+**The grid is read only.** Pages, sorting, filters (`ILIKE` included; `contains` escapes `%` and
+`_`), the row count (capped on large tables), copy as TSV, CSV, JSON or `INSERT`, and a read
+only row detail. The tab says why it cannot be edited, there is no pending changes panel, and no
+write is sent from the grid. Change data in the SQL tab.
+
+**Structure.** Columns with their full type (`LowCardinality(Nullable(String))`), nullable,
+`DEFAULT`, `MATERIALIZED` and `ALIAS` marked generated, comments; the primary key (not unique) and
+the data skipping indexes; no foreign keys. **DDL** is the server's `SHOW CREATE TABLE`
+(`SHOW CREATE DICTIONARY` for a dictionary). Read only: no structure editing.
+
+**The SQL tab.** Each tab has its own server session: `USE`, `SET` and temporary tables last as
+long as the tab. Highlighting, completion, formatting, comments, history and saved queries work as
+for the other engines; Run adds `LIMIT n` to a `SELECT` that has none (before `SETTINGS` and
+`FORMAT`). A statement with its own `FORMAT` clause shows the server's raw output as text, one
+row per line; a write shows the rows it wrote when the server counts them. The tab keeps the first
+10,000 rows (a banner says "truncated") and stops reading; a value of hundreds of megabytes is
+shown as a preview. A server error in the middle of a result is an error, never a short result
+shown as complete. **Cancel** returns at once and kills the query on the server (reads and
+`INSERT ... SELECT` alike); the tab stays usable.
+
+**Safe mode.** Reads are `SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXISTS` and `EXPLAIN` of a read;
+everything else is a write and asks for confirmation on a `prod` connection. Every read also goes
+out with the server's `readonly = 2`, so a statement taken for a read that writes is refused by the
+server. A text it is not sure about (an unknown function in a table position, a statement over
+256 KiB, a lifted `max_...` limit) is a write. A table function that takes credentials
+(`remote`, `mysql`, `s3`, `url`...) never reaches the history.
+
+**Export.** A table or a filtered grid goes to CSV, JSON or a SQL file, streamed row by row
+with the values whole (a value above 32 MiB is refused, never cut). Exporting a SQL tab's result
+is not offered on ClickHouse yet (the tab runs in a server session the export does not share).
+
+**Read only accounts.** A user with `readonly = 1` works: TableMax sends no setting for it (the
+server would refuse them) and reads its results with `FORMAT` added to the text. Without
+`SELECT(query_id, user, query) ON system.processes` the server refuses `KILL QUERY`: Cancel returns at
+once but the query may run on until it ends, and the next statement of the tab can wait for it
+(#689). Without a grant on `system.data_skipping_indices` the skip indexes are left out.
+
+**What it does not do yet.** Writing from the grid, import (step 2); live progress, the process
+list, `FINAL`, dedicated sidebar sections for materialized views and dictionaries (step 3);
+HTTP paths and proxies, clusters, JWT and certificate authentication (step 4); the native
+protocol, never. Row edits, boards, diagrams, users, backup and routines are not offered. After a
+`SET` in a SQL tab every later statement of that tab asks for confirmation on a protected
+connection (#643, #982): the notes of `docs/notes/clickhouse-01-followups.md` list the
+limits of each merged pull request.
+
 ## Import and export
 
 TableMax writes a table, a filtered grid, a page, some selected rows or a whole query result

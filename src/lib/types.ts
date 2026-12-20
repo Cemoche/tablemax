@@ -350,7 +350,6 @@ export interface RedisSettings {
 export interface AppFlags {
   sqlserver: boolean;
   redis: boolean;
-  clickhouse: boolean;
 }
 
 /**

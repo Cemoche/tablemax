@@ -8,7 +8,6 @@ import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import type { CellValue, ForeignKeyInfo, ResultSet, RowKey, StructurePreview } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
-import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { shownTableIdentity, usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -3015,8 +3014,6 @@ test("a renamed table is read from the database under its new name, not from the
 const engine = strings.grid.readOnlyEngine;
 /** A connected ClickHouse workspace that reported its capabilities, tab t1 showing the table. */
 function clickHouseTab(over: Partial<Workspace> = {}) {
-  useFlags.setState({ clickhouse: true });
-  onTestFinished(() => useFlags.setState({ clickhouse: false }));
   useWorkspaces.setState({
     workspaces: [
       workspaceOf({

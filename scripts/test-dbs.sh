@@ -177,10 +177,10 @@ case "${1:-}" in
       echo "export TABLEMAX_TEST_MSSQL_URLS=${MSSQL_URLS}"
       echo "export TABLEMAX_TEST_MSSQL_READER_URL=${MSSQL_READER_URL}"
     fi
-    # Redis, SQL Server and ClickHouse are experimental until they ship (flags.rs); each
-    # name is removed with its flag. MongoDB left the list with #76: its tests prove the
-    # default build connects.
-    echo "export TABLEMAX_EXPERIMENTAL=redis,sqlserver,clickhouse"
+    # Redis and SQL Server are experimental until they ship (flags.rs); each name is removed
+    # with its flag. MongoDB left the list with #76 and ClickHouse with #367: their tests
+    # prove the default build connects.
+    echo "export TABLEMAX_EXPERIMENTAL=redis,sqlserver"
     ;;
   *)
     echo "usage: $0 up|down|env" >&2

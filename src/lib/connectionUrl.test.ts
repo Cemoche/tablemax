@@ -108,7 +108,7 @@ test("importConnectionUrl: one answer for the dialog and a paste in Host; an exp
   for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
     // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
     expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
-    expect(importConnectionUrl(url, { redis: true, clickhouse: true })).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { redis: true })).toEqual({ error: strings.url.invalid });
     expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
       ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
     });
@@ -586,7 +586,7 @@ test("a password cut by a raw '/' never lands in a saved field (review of #558)"
     "clickhouse://ch.example.com?ssh=me@bastion",
   ]) {
     expect(() => parseConnectionUrl(url), url).toThrow(strings.clickHouseForm.urlRawAt);
-    const answer = importConnectionUrl(url, { clickhouse: true });
+    const answer = importConnectionUrl(url, {});
     expect(answer, url).toEqual({ error: strings.clickHouseForm.urlRawAt });
     for (const part of ["admin", "1234", "abc", "ch.example.com"]) expect(strings.clickHouseForm.urlRawAt).not.toContain(part);
   }
@@ -656,28 +656,28 @@ test("a ClickHouse URL's parameters: sslmode, ssh and ssh-auth only; anything el
   expect(parseConnectionUrl("clickhouse://ch.example.com?&").warnings).toEqual([]);
 });
 
-test("importConnectionUrl: a ClickHouse URL only with its flag; nothing else becomes a ClickHouse connection", () => {
+test("importConnectionUrl: a ClickHouse URL needs no flag (#367); nothing else becomes a ClickHouse connection", () => {
   const url = "clickhouse://analyst:s3cret@ch.example.com:8443/events";
+  // No flag (#367): taken whatever the other engines' flags say.
   for (const flags of [{}, { sqlserver: true, redis: true }]) {
-    // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
-    expect(importConnectionUrl(url, flags)).toEqual({ error: strings.url.invalid });
-    expect(importConnectionUrl(`  CLICKHOUSE://ch.example.com`, flags)).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, flags)).toMatchObject({
+      ok: { config: { kind: "clickHouse", host: "ch.example.com", port: 8443, database: "events" }, password: "s3cret" },
+    });
+    expect(importConnectionUrl(`  CLICKHOUSE://ch.example.com`, flags)).toMatchObject({
+      ok: { config: { kind: "clickHouse", host: "ch.example.com" } },
+    });
   }
-  expect(importConnectionUrl(url, { clickhouse: true })).toMatchObject({
-    ok: { config: { kind: "clickHouse", host: "ch.example.com", port: 8443, database: "events" }, password: "s3cret" },
-  });
-  // Not ClickHouse URLs, with the flag on or off: never read as ClickHouse nor another engine.
+  // Not ClickHouse URLs: never read as ClickHouse nor another engine.
   for (const other of [
     "clickhouses://analyst:s3cret@ch.example.com",
     "http://analyst:s3cret@ch.example.com:8123",
     "https://analyst:s3cret@ch.example.com:8443/?database=events",
     "ch://analyst:s3cret@ch.example.com",
   ]) {
-    expect(importConnectionUrl(other, { clickhouse: true }), other).toEqual({ error: strings.url.invalid });
     expect(importConnectionUrl(other, {}), other).toEqual({ error: strings.url.invalid });
   }
-  // A refusal of a ClickHouse URL with the flag on holds no part of it either.
-  const refused = importConnectionUrl("clickhouse://analyst:s3cret%00@ch.example.com", { clickhouse: true });
+  // A refusal of a ClickHouse URL holds no part of it either.
+  const refused = importConnectionUrl("clickhouse://analyst:s3cret%00@ch.example.com", {});
   expect(refused).toEqual({ error: strings.clickHouseForm.urlControl });
 });
 

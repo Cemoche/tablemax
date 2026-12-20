@@ -1,11 +1,10 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
-import { useFlags } from "../../stores/flags";
 import { type Workspace, clickHouseCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { CloseConfirm } from "./CloseConfirm";
 import { WorkspaceView } from "./WorkspaceView";
@@ -87,8 +86,6 @@ test("Ctrl+S commits the pending changes of the active table tab", async () => {
 });
 
 test("Ctrl+S does nothing on a connection without grid editing (ClickHouse), whatever sits in the store", async () => {
-  useFlags.setState({ clickhouse: true });
-  onTestFinished(() => useFlags.setState({ clickhouse: false }));
   useWorkspaces.setState({
     workspaces: [{ ...base, dialect: "clickHouse", kind: "clickHouse", capabilities: { ...clickHouseCapabilities } }],
     activeWorkspaceId: "w1",

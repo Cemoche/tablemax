@@ -144,12 +144,11 @@ export interface ParsedConnectionUrl {
 
 /**
  * The experimental engines whose URLs are taken (`AppFlags`); the stable ones always are
- * (MongoDB too since #76).
+ * (MongoDB since #76, ClickHouse since #367).
  */
 export interface UrlImportFlags {
   sqlserver?: boolean;
   redis?: boolean;
-  clickhouse?: boolean;
 }
 
 /** A text that starts like a URL of any scheme (`scheme://`): it may carry `user:password@`. */
@@ -177,7 +176,6 @@ export function importConnectionUrl(
 ): { ok: ParsedConnectionUrl } | { error: string } {
   if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
-  if (!flags.clickhouse && /^\s*clickhouse:/i.test(text)) return { error: strings.url.invalid };
   try {
     return { ok: withSslDefaultNote(parseConnectionUrl(text)) };
   } catch (e) {

@@ -8,7 +8,7 @@ import { importConnectionUrl, toConnectionUrl } from "./connectionUrl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
 
-const FLAGS = { sqlserver: true, redis: true, clickhouse: true };
+const FLAGS = { sqlserver: true, redis: true };
 
 /** Every scheme the URL importer takes (experimental ones with their flag on). */
 const SCHEMES = [

@@ -49,21 +49,10 @@ test("a SQL Server URL is refused while the experimental flag is off, and taken 
   );
 });
 
-test("a ClickHouse URL is not a valid URL while ClickHouse is experimental and off (nothing names it), taken when on", async () => {
+test("a ClickHouse URL is taken without any flag (#367), whatever the other engines' flags say", async () => {
   const user = userEvent.setup();
   const onResult = vi.fn();
-  // Off: also with every other experimental engine on.
-  const off = render(<UrlImportDialog sqlserver redis onResult={onResult} onCancel={vi.fn()} />);
-  for (const url of ["clickhouse://analyst:ch-s3cret@ch.example.com/events", "  CLICKHOUSE://ch.example.com"]) {
-    await user.clear(screen.getByLabelText(strings.url.label));
-    await user.type(screen.getByLabelText(strings.url.label), url);
-    expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
-    expect(document.body.textContent).not.toMatch(/clickhouse|ch-s3cret/i);
-    expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
-  }
-  expect(onResult).not.toHaveBeenCalled();
-  off.unmount();
-  render(<UrlImportDialog clickhouse onResult={onResult} onCancel={vi.fn()} />);
+  render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
   await user.type(screen.getByLabelText(strings.url.label), "clickhouse://analyst:ch-s3cret@ch.example.com/events?sslmode=require");
   expect(screen.queryByRole("alert")).toBeNull();
   // What the URL risks is said before it is opened; the password, never.

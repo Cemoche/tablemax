@@ -79,7 +79,7 @@ beforeEach(() => {
   unhandled.length = 0;
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null, queryTabPending: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);
@@ -644,10 +644,10 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   };
   // The flags not read yet (the mock answers nothing): the stable engines only (MongoDB is one, #76).
   let close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
   close();
   // Off, with another experimental engine on.
-  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false });
   close = await openForm();
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
   expect(drivers()).not.toContain("sqlServer");
@@ -655,16 +655,16 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   // A backend that does not know the flag yet answers without it: off.
   vi.mocked(ipc.appFlags).mockResolvedValue({ redis: false } as never);
   close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
   close();
   // A failed read leaves it off.
   vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no backend" });
   close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
   close();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false });
   await openForm();
-  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]));
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb"]));
   // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
   await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
   const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
@@ -696,7 +696,7 @@ test("mongo_visible_without_flag: MongoDB is offered in every build, before the 
   expect(within(dialog).queryByRole("alert")).toBeNull();
   expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
   failed.unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -719,8 +719,8 @@ test("Redis is offered only when the backend says its experimental flag is on; o
   // No answer, an answer without the flag, the other flags alone, a failed read: no Redis anywhere.
   const off: (() => void)[] = [
     () => {},
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false }),
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false }),
     () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
   ];
   for (const [i, arrange] of off.entries()) {
@@ -737,13 +737,13 @@ test("Redis is offered only when the backend says its experimental flag is on; o
     unmount();
     vi.mocked(ipc.appFlags).mockClear();
   }
-  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: true, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: true });
   await openForm();
   await waitFor(() => expect(drivers()).toContain("redis"));
   expect(drivers()).toContain("mongoDb");
 });
 
-test("ClickHouse is offered only when the backend says its experimental flag is on; off before it answers and on a failed read", async () => {
+test("clickhouse_visible_without_flag: ClickHouse is offered and its URLs are taken whatever the flags say (#367), even before they are read or when the read fails", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
   const drivers = () =>
@@ -755,34 +755,31 @@ test("ClickHouse is offered only when the backend says its experimental flag is 
     await user.keyboard("{Control>}n{/Control}");
     return view;
   };
-  // No answer yet, an answer without the flag, the other flags alone, a failed read: no ClickHouse anywhere.
-  const off: (() => void)[] = [
+  // No answer yet, an answer without any flag, every other flag on, a failed read: ClickHouse is there each time.
+  const arranged: (() => void)[] = [
     () => {},
     () => vi.mocked(ipc.appFlags).mockResolvedValue({ redis: false, sqlserver: false } as never),
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: true, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: true }),
     () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
   ];
-  for (const [i, arrange] of off.entries()) {
+  for (const [i, arrange] of arranged.entries()) {
     arrange();
     const { unmount } = await openForm();
-    expect(drivers(), `${i}`).not.toContain("clickHouse");
-    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    expect(drivers(), `${i}`).toContain("clickHouse");
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
-    await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://localhost");
-    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.invalid);
-    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    await user.type(
+      within(dialog).getByLabelText(strings.url.label),
+      "clickhouse://analyst@ch.example.com/events",
+    );
+    expect(within(dialog).queryByRole("alert"), `${i}`).toBeNull();
+    expect(within(dialog).getByRole("button", { name: strings.url.open }), `${i}`).toBeEnabled();
     unmount();
     vi.mocked(ipc.appFlags).mockClear();
   }
-  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: true });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false });
   await openForm();
   await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]));
-  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
-  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
-  await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://analyst@ch.example.com/events");
-  expect(within(dialog).queryByRole("alert")).toBeNull();
-  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {
