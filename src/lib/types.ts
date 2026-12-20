@@ -924,6 +924,8 @@ export interface DumpTool {
 
 /** The Backup Tools settings: added folders (removed by index) and every tool of the last scan. */
 export interface BackupToolsState {
+  /** The oldest pg_dump the backend uses (an older one is listed with the reason it is not). */
+  pgDumpMinMajor: number;
   folders: string[];
   tools: DumpTool[];
 }
