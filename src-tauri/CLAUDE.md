@@ -261,8 +261,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   nested or not, heredocs as strings or not; reads = `SELECT` / `WITH` / `SHOW` /
   `DESCRIBE` / `EXISTS` / `EXPLAIN` of a query; a table function outside
   `LOCAL_TABLE_FUNCTIONS`, a listed scalar such as `file`, or a setting outside
-  `HARMLESS_SETTINGS` is a write) and `clickhouse_output` (where a `FORMAT` clause is or
-  goes). Its rules and what `readonly = 1` does not stop are in its module docs. Its
+  `HARMLESS_SETTINGS` is a write), `clickhouse_output` (where a `FORMAT` clause is or
+  goes) and `changes_session` (#643: a statement that may change the SQL tab's server
+  session, a `SET`…; after one, `manager::execute_batch` classifies every statement of
+  that session as a write, `safety::classify_batch`, until a new SQL tab session). Its rules and what `readonly = 1` does not stop are in its module docs. Its
   lexer reads every text as the server does or stops: the tests hold a port of the
   server's lexer (`safety/clickhouse/server_lexer.rs`, from ClickHouse's
   `src/Parsers/Lexer.cpp`) and check both against generated texts and the cases shared
