@@ -30,7 +30,7 @@
   |---|---|---|---|
   | Disable | `sslmode=disable` | `--ssl-mode=DISABLED` | `--skip-ssl` |
   | Prefer | `sslmode=prefer` | `--ssl-mode=PREFERRED` | `--ssl --skip-ssl-verify-server-cert` |
-  | Require | `sslmode=require` | `--ssl-mode=REQUIRED` | `--ssl --skip-ssl-verify-server-cert` |
+  | Require | `sslmode=require` | `--ssl-mode=REQUIRED` | `--ssl --ssl-verify-server-cert` (+ `--ssl-ca=<CA>` si présent ; `--ssl` seul retombe en clair, #960) ; outil < 11.4 : CA requis et pas de SSH ; outil ≥ 11.4 sans CA ni SSH : serveur MariaDB ≥ 11.4 requis (TLS « zéro configuration ») ; sinon refus (#974, docs de `backup/args.rs`) |
   | VerifyCa | `sslmode=verify-ca sslrootcert=<CA>` ; sans CA : refus | (mode absent pour MySQL) | (absent) |
   | VerifyFull | `sslmode=verify-full sslrootcert=<CA>`, sans CA `sslrootcert=system` | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<CA>` ; sans CA ou à travers SSH : refus | `--ssl --ssl-verify-server-cert --ssl-ca=<CA>` ; sans CA ou à travers SSH : refus |
 
