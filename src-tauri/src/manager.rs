@@ -1077,11 +1077,11 @@ fn weaker_than_shown(ws: &Workspace, session: &dyn Session) -> bool {
     session.tls_state().is_weaker_than(ws.tls)
 }
 
-/// The engine checks on `cfg`: for the experimental engines (SQL Server, ClickHouse, Redis)
-/// their flag in `flags`, then what the driver does not take (those and MongoDB). To save,
+/// The engine checks on `cfg`: for the experimental engines (ClickHouse, Redis) their flag
+/// in `flags`, then what the driver does not take (those, SQL Server and MongoDB). To save,
 /// to test and to open. Other drivers pass.
 fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
-    check_sqlserver_config_with(cfg, flags.sqlserver)?;
+    check_sqlserver_config(cfg)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config(cfg)?;
     check_redis_config_with(cfg, flags.redis)?;
@@ -1148,15 +1148,13 @@ fn connect_params(
 /// The CA file extensions the SQL Server driver reads.
 const SQLSERVER_CA_EXTENSIONS: [&str; 3] = ["pem", "crt", "der"];
 
-/// Refuses a SQL Server connection (to save, to test or to open) while the feature is off
-/// (`enabled`), with a TLS mode the driver does not offer, a client certificate or key, a
+/// Refuses a SQL Server connection (to save, to test or to open) with a TLS mode the driver does not offer, a client certificate or key, a
 /// CA file that is not a `.pem`, `.crt` or `.der`, a named instance (`host\INSTANCE`) or
 /// port 0. Each message says what to change. Other drivers pass.
-fn check_sqlserver_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+fn check_sqlserver_config(cfg: &ConnectionConfig) -> AppResult<()> {
     if cfg.kind != DriverKind::SqlServer {
         return Ok(());
     }
-    crate::flags::ensure_sqlserver_enabled(enabled)?;
     let invalid = |message: &str| Err(AppError::new(ErrorKind::Invalid, message));
     if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
         return invalid(
@@ -12489,21 +12487,13 @@ mod tests {
     #[test]
     fn check_sqlserver_config_refuses() {
         let ok = sqlserver_cfg();
-        check_sqlserver_config_with(&ok, true).unwrap();
-        // The flag first: nothing else is looked at while it is off.
-        let err = check_sqlserver_config_with(&ok, false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(
-            err.message.contains("TABLEMAX_EXPERIMENTAL=sqlserver"),
-            "{}",
-            err.message
-        );
+        check_sqlserver_config(&ok).unwrap();
 
         // Each refusal is Invalid and says what to change.
         let refused = |change: &dyn Fn(&mut ConnectionConfig), says: &str| {
             let mut c = sqlserver_cfg();
             change(&mut c);
-            let err = check_sqlserver_config_with(&c, true).unwrap_err();
+            let err = check_sqlserver_config(&c).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{says}");
             assert!(err.message.contains(says), "{}", err.message);
         };
@@ -12537,7 +12527,7 @@ mod tests {
         let accepted = |change: &dyn Fn(&mut ConnectionConfig)| {
             let mut c = sqlserver_cfg();
             change(&mut c);
-            check_sqlserver_config_with(&c, true).unwrap();
+            check_sqlserver_config(&c).unwrap();
         };
         for mode in [
             SslMode::Disable,
@@ -12553,14 +12543,14 @@ mod tests {
                 c.ssl.ca_file = Some(ca.into());
             });
         }
-        // Other drivers are not concerned, flag or not, whatever their settings.
+        // Other drivers are not concerned, whatever their settings.
         let mut pg = cfg(DriverKind::Postgres, PasswordMode::Ask);
         pg.host = "srv\\x".into();
         pg.port = 0;
         pg.ssl.mode = SslMode::VerifyCa;
         pg.ssl.cert_file = Some("/certs/client.p12".into());
-        check_sqlserver_config_with(&pg, false).unwrap();
-        check_sqlserver_config_with(&mongo_cfg(SslMode::Require), false).unwrap();
+        check_sqlserver_config(&pg).unwrap();
+        check_sqlserver_config(&mongo_cfg(SslMode::Require)).unwrap();
     }
 
     /// A manager under `flags` (not the environment's) whose keyring counts its reads.
@@ -12584,92 +12574,12 @@ mod tests {
         f
     }
 
-    /// A SQL Server connection already in `app.db` (as saved while the flag was on), its
-    /// password in the keyring, through an SSH server nobody answers at when `over_ssh`.
-    fn stored_sqlserver(
-        mgr: &SessionManager,
-        secrets: &CountingSecrets,
-        id: &str,
-        over_ssh: bool,
-    ) -> ConnectionConfig {
-        let mut c = sqlserver_cfg();
-        c.id = id.into();
-        c.password_mode = PasswordMode::Keyring;
-        if over_ssh {
-            c.ssh = Some(unreachable_ssh());
-        }
-        mgr.store.upsert(&c).unwrap();
-        secrets
-            .inner
-            .set(&SecretKey::new(id, SecretKind::DbPassword), "stored-pw")
-            .unwrap();
-        c
-    }
-
-    /// With the flag off, a SQL Server connection is not saved, not tested and not
-    /// opened; its keyring entry is not read and nothing reaches an SSH server for it
-    /// (nothing listens on port 1: trying would be a Connection error, not Invalid).
+    /// With every experimental flag off (#334), a SQL Server connection is saved and listed,
+    /// and testing or opening it reaches the driver: nothing listens on port 1 of
+    /// 127.0.0.1, a Connection error.
     #[tokio::test]
-    async fn sqlserver_is_refused_without_the_flag() {
-        let (_dir, secrets, mgr) = flagged(flags::AppFlags::default());
-        let experimental = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert!(
-                err.message.contains("SQL Server support is experimental"),
-                "{}",
-                err.message
-            );
-        };
-        let saved = mgr
-            .save_connection(sqlserver_cfg(), Some("pw".into()), None)
-            .await;
-        experimental(saved.unwrap_err());
-        assert!(mgr.list_connections().await.unwrap().is_empty());
-
-        let tested = mgr
-            .test_connection(&sqlserver_cfg(), Some("pw".into()), None, None)
-            .await;
-        experimental(tested.unwrap_err());
-        let mut over_ssh = sqlserver_cfg();
-        over_ssh.ssh = Some(unreachable_ssh());
-        let tested = mgr
-            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
-            .await;
-        experimental(tested.unwrap_err());
-
-        // One already in `app.db` is neither opened nor tested, with or without SSH.
-        let reads = secrets.gets.load(Ordering::SeqCst);
-        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
-            let stored = stored_sqlserver(&mgr, &secrets, id, ssh);
-            let opened = mgr
-                .open_workspace(id, None, Some("ssh-pw".into()), None)
-                .await;
-            experimental(opened.unwrap_err());
-            let tested = mgr
-                .test_connection(&stored, None, Some("ssh-pw".into()), None)
-                .await;
-            experimental(tested.unwrap_err());
-        }
-        assert_eq!(
-            secrets.gets.load(Ordering::SeqCst),
-            reads,
-            "keyring never read"
-        );
-        // The other flags do not open SQL Server.
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
-            f.clickhouse = true;
-            f.redis = true;
-        }));
-        let saved = mgr.save_connection(sqlserver_cfg(), None, None).await;
-        experimental(saved.unwrap_err());
-    }
-
-    /// With the flag on, a SQL Server connection is saved and listed, and testing or
-    /// opening it reaches the driver: nothing listens on port 1 of 127.0.0.1, a
-    /// Connection error (no longer the provisional "not built yet").
-    #[tokio::test]
-    async fn sqlserver_with_the_flag_is_saved_and_reaches_the_driver() {
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.sqlserver = true));
+    async fn sql_server_connects_without_flag() {
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
         let mut local = sqlserver_cfg();
         local.host = "127.0.0.1".into();
         local.port = 1;
@@ -12681,7 +12591,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
         assert_eq!(listed[0].kind, DriverKind::SqlServer);
-        // What the driver does not take is refused at save, flag or not.
+        // What the driver does not take is refused at save.
         let mut named = sqlserver_cfg();
         named.host = "srv\\SQLEXPRESS".into();
         let err = mgr.save_connection(named, None, None).await.unwrap_err();
@@ -12818,7 +12728,6 @@ mod tests {
         );
         // The other flags do not open ClickHouse.
         let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
-            f.sqlserver = true;
             f.redis = true;
         }));
         let saved = mgr.save_connection(ch(), None, None).await;
@@ -12847,7 +12756,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
         assert_eq!(listed[0].kind, DriverKind::ClickHouse);
-        // What the driver does not take is refused at save, flag or not.
+        // What the driver does not take is refused at save.
         let prefer = clickhouse_cfg(SslMode::Prefer);
         let err = mgr.save_connection(prefer, None, None).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);

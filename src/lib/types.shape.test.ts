@@ -775,7 +775,7 @@ test("SavedFile (diagram_export_save)", () => {
 });
 
 // driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
-// flags.rs AppFlags.sqlserver.
+// flags.rs: no AppFlags.sqlserver since #334 (`sqlserver_is_not_a_flag`).
 test("sql_server_shapes", () => {
   const c: ConnectionConfig = JSON.parse(`{
     "id":"s","name":"n","color":"swatch-1","envTag":"dev","kind":"sqlServer",
@@ -803,8 +803,8 @@ test("sql_server_shapes", () => {
   const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
-  const flags: AppFlags = JSON.parse('{"sqlserver":true}');
-  expect(flags).toEqual({ sqlserver: true });
+  const flags: AppFlags = JSON.parse('{"redis":false,"clickhouse":false}');
+  expect(Object.keys(flags)).not.toContain("sqlserver");
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
@@ -821,7 +821,7 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
+  const flags: AppFlags = JSON.parse('{"redis":false,"clickhouse":true}');
   expect(flags.clickhouse).toBe(true);
   // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
   expect(Object.keys(flags)).not.toContain("mongodb");

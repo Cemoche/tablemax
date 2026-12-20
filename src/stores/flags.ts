@@ -7,4 +7,4 @@ import type { AppFlags } from "../lib/types";
  * (`ipc.appFlags`): an experimental feature never shows by mistake. MongoDB is not one since
  * #76: it is in every build.
  */
-export const useFlags = create<AppFlags>(() => ({ sqlserver: false, redis: false, clickhouse: false }));
+export const useFlags = create<AppFlags>(() => ({ redis: false, clickhouse: false }));

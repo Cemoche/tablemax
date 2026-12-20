@@ -9,7 +9,7 @@ import { strings } from "./strings";
 
 const afterScheme = (text: string) => text.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
 
-const ALL = { sqlserver: true, redis: true, clickhouse: true };
+const ALL = { redis: true, clickhouse: true };
 
 test.each(cases.userInfo)("the user info of $text is the repair's too", ({ text, userInfo }) => {
   const rest = afterScheme(text);

@@ -1,5 +1,5 @@
-//! SQL Server driver on `tiberius-ng` (imported as `tiberius`; experimental:
-//! `TABLEMAX_EXPERIMENTAL=sqlserver`). Plan `2026-12-08-tablemax-sqlserver-01.md`.
+//! SQL Server driver on `tiberius-ng` (imported as `tiberius`; in every build since #334, no
+//! flag). Plan `2026-12-08-tablemax-sqlserver-01.md`.
 //!
 //! - `connect.rs`: the session's stream from the connection's route (no listener, #151),
 //!   TLS modes, the CA file read and counted before dialing, the 15 s bound, the version

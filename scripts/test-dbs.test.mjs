@@ -256,11 +256,11 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
     expect(other).toContain(`export TABLEMAX_TEST_MSSQL_READER_URL=${READER}:15331/tablemax_test\n`);
   });
 
-  it("env switches the experimental SQL Server flag on, asked or not", () => {
+  it("env no longer names SQL Server among the experimental flags, asked or not (#334)", () => {
     for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }]) {
       const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, run("env", vars).out).split(",");
       expect(flags).not.toContain("mongodb");
-      expect(flags).toContain("sqlserver");
+      expect(flags).not.toContain("sqlserver");
     }
   });
 

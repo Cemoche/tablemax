@@ -960,7 +960,6 @@ pub async fn connect_with(
         DriverKind::Postgres => postgres::connect_postgres(params).await,
         DriverKind::MySql | DriverKind::MariaDb => mysql::connect_mysql(params).await,
         DriverKind::SqlServer => {
-            crate::flags::ensure_sqlserver_enabled(flags.sqlserver)?;
             // Boxed: the TDS login future is large, and inline it would grow every future
             // that awaits a connect (the manager's tests overflowed their stack).
             Box::pin(sqlserver::connect_sqlserver(params)).await
@@ -1024,10 +1023,10 @@ mod tests {
         }
     }
 
-    /// SQL Server connects only with its experimental flag; with it, the driver dials
-    /// (nothing listens on port 1: a Connection error, never a panic, never the password).
+    /// SQL Server needs no flag (#334): the driver dials (nothing listens on port 1: a
+    /// Connection error, never a panic, never the password).
     #[tokio::test]
-    async fn sqlserver_connect_needs_the_flag_then_dials() {
+    async fn sqlserver_connect_needs_no_flag() {
         let params = ConnectParams {
             kind: DriverKind::SqlServer,
             host: "127.0.0.1".into(),
@@ -1041,44 +1040,21 @@ mod tests {
             mongo: None,
             traffic: None,
         };
-        let off = crate::flags::AppFlags::default();
-        let err = connect_with(&params, off)
-            .await
-            .err()
-            .expect("the flag is off");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(
-            err.message.contains("SQL Server support is experimental"),
-            "{}",
-            err.message
-        );
-        assert!(!err.message.contains("s3cret-value"));
-        // The other flags do not open it.
-        let others = crate::flags::AppFlags {
-            redis: true,
-            clickhouse: true,
-            ..off
-        };
-        let err = connect_with(&params, others)
-            .await
-            .err()
-            .expect("the sqlserver flag is off");
-        assert!(
-            err.message.contains("SQL Server support is experimental"),
-            "{}",
-            err.message
-        );
-        // Flag on: the driver dials.
-        let on = crate::flags::AppFlags {
-            sqlserver: true,
-            ..off
-        };
-        let err = connect_with(&params, on)
-            .await
-            .err()
-            .expect("nothing listens on port 1");
-        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
-        assert!(!err.message.contains("s3cret-value"));
+        // No flag (#334): the driver dials, whatever the flags say.
+        for flags in [
+            crate::flags::AppFlags::default(),
+            crate::flags::AppFlags {
+                redis: true,
+                clickhouse: true,
+            },
+        ] {
+            let err = connect_with(&params, flags)
+                .await
+                .err()
+                .expect("nothing listens on port 1");
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+            assert!(!err.message.contains("s3cret-value"));
+        }
     }
 
     #[test]
@@ -1137,7 +1113,6 @@ mod tests {
         let params = clickhouse_params();
         let off = crate::flags::AppFlags::default();
         let others = crate::flags::AppFlags {
-            sqlserver: true,
             redis: true,
             ..off
         };

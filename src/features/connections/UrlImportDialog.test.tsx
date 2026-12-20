@@ -24,21 +24,10 @@ test("an invalid URL shows an error and cannot be opened", async () => {
   expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
 });
 
-test("a SQL Server URL is refused while the experimental flag is off, and taken with it", async () => {
+test("a SQL Server URL is taken without any flag (#334)", async () => {
   const user = userEvent.setup();
   const onResult = vi.fn();
-  const off = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
-  for (const url of ["sqlserver://sa@db.example.com/shop", "  MSSQL://sa:pw@db.example.com:1433/shop"]) {
-    await user.clear(screen.getByLabelText(strings.url.label));
-    await user.type(screen.getByLabelText(strings.url.label), url);
-    // The same answer as any unknown scheme: nothing names the engine.
-    expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
-    expect(screen.getByRole("alert")).not.toHaveTextContent(/sql server/i);
-    expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
-  }
-  expect(onResult).not.toHaveBeenCalled();
-  off.unmount();
-  render(<UrlImportDialog sqlserver onResult={onResult} onCancel={vi.fn()} />);
+  render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
   await user.type(screen.getByLabelText(strings.url.label), "mssql://sa:pw@db.example.com/shop");
   expect(screen.queryByRole("alert")).toBeNull();
   await user.click(screen.getByRole("button", { name: strings.url.open }));
@@ -53,7 +42,7 @@ test("a ClickHouse URL is not a valid URL while ClickHouse is experimental and o
   const user = userEvent.setup();
   const onResult = vi.fn();
   // Off: also with every other experimental engine on.
-  const off = render(<UrlImportDialog sqlserver redis onResult={onResult} onCancel={vi.fn()} />);
+  const off = render(<UrlImportDialog redis onResult={onResult} onCancel={vi.fn()} />);
   for (const url of ["clickhouse://analyst:ch-s3cret@ch.example.com/events", "  CLICKHOUSE://ch.example.com"]) {
     await user.clear(screen.getByLabelText(strings.url.label));
     await user.type(screen.getByLabelText(strings.url.label), url);

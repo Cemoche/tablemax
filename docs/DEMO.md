@@ -25,6 +25,12 @@ once and is closed. The demo connections are in the **Demo** group: **Demo · SQ
 password), and Postgres 16, MySQL 8, MariaDB 11 and MongoDB (password `tablemax`, asked at
 each connect). **Demo · MariaDB 11** is tagged `prod`.
 
+SQL Server is not part of the default demo (it needs about 2 GB of RAM and an amd64 machine).
+`TABLEMAX_DEMO_SQLSERVER=1 pnpm demo:db` starts it with the test stack, seeds the database
+`shop` (`customers` and `orders` with identity keys and a foreign key, the view `paid_orders`,
+the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
+`Tablemax-test-1`, asked at each connect).
+
 ## The tour
 
 1. **SSH tunnel + verified TLS, with a host key prompt.** Click **+** (New connection, `Ctrl+N`).

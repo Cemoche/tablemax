@@ -683,6 +683,64 @@ count is capped on large collections, and every read has a server-side time limi
 MongoDB is read only in this version, so the confirmations of safe mode do not apply to it:
 **Confirm all queries** is not offered on a MongoDB connection.
 
+## SQL Server
+
+TableMax reads and edits SQL Server 2012 and newer (checked on 2022; Azure SQL Database
+connects too, with the catalog queries kept compatible). It is in every build, like MongoDB: no
+flag. The manual check of the release is `docs/notes/sqlserver-01-manual-check.md`.
+
+**Connecting.** Login with a SQL Server user name and password (the password lives in the
+keyring or is asked). Host takes the server name alone and Port its port (1433); named
+instances (`server\INSTANCE`), protocol prefixes (`tcp:`, `np:`) and `(local)` / `(localdb)`
+are refused with a message, and there is no Windows (integrated) or Microsoft Entra
+authentication. An empty Database means the login's default database; switching database
+reconnects. The test stack is `127.0.0.1:14331`, login `sa`.
+
+**TLS.** The login is always encrypted, in every mode. **Disable** encrypts only the login
+(the rest of the session is clear text, which is what SQL Server does when the server does
+not force encryption); **Prefer** and **Require** encrypt everything and do not check the
+certificate; **Verify-full** checks the chain and the host name against the system roots or
+against **CA…** (one certificate, `.pem`, `.crt` or `.der`; a file holding several is
+refused), with TLS 1.2. `verify-ca` is not offered (a URL asking for it opens as
+Verify-full), and there is no client certificate. A server that offers no encryption at all
+is refused before the login is sent.
+
+**SSH.** A tunnel works like for the other engines, and nothing listens on your machine:
+TableMax dials through the SSH session itself.
+
+**Browsing and editing.** Databases, schemas, tables and views, `Ctrl+P`, the grid with
+pages, sorting and filters (`contains` escapes `[`, `%` and `_`; the count is capped on large
+tables), and row edits with the usual pending changes panel. A commit runs in one
+transaction and each change must touch exactly the row shown (a trigger's extra counts or
+`SET NOCOUNT ON` do not confuse it); a table dropped, recreated or altered (a column renamed
+or retyped) since the tab read it is refused (`TABLE_REPLACED`). Identity columns, `rowversion`
+and computed columns are read only: leave an identity cell empty on a new row and the server
+fills it. Safe mode reads T-SQL itself: a batch with `DECLARE`, a table hint, `OPENQUERY`,
+`SELECT … INTO` or a statement word it is not sure about is a write.
+
+**The SQL tab.** A script may use `GO` on its own line (with a count, `GO 5`), `DECLARE`,
+temporary tables and several `SELECT`s: each result set has its own tab, up to a cap
+(extra sets are counted and not kept). Run adds `TOP (n)` to a batch that is one plain
+`SELECT`. **Cancel** sends an attention signal on the same connection: a `WAITFOR` or a
+stream of rows stops within about a second; in the worst case (a server that does not
+answer) it takes about 10 seconds and the session is lost.
+
+**Structure.** Columns with their full types, defaults, identity, computed columns, keys,
+indexes and foreign keys, and **DDL**: a view's stored definition as is (an encrypted module
+says so), a table's `CREATE TABLE` rebuilt SSMS-style with `GO` between statements.
+Read only: no table, column or index can be edited from the Structure tab yet.
+
+**What it does not do yet.** Money exactness: `money` and `smallmoney` reach the grid through
+a floating point number, so a value above about 5.5 × 10¹¹ may differ in its last digit;
+every other number type (`decimal`, `numeric`, `bigint`) is exact. Import and export (CSV,
+JSON, SQL) are not wired to SQL Server; boards, diagrams and the process list are not
+offered; the account lists of a database (users, roles, permissions) exist in the backend
+and are read only, with no screen yet and no login or server role; there is no routine
+definition view; DDL of a table does not cover everything a server can hold (the notes of
+`docs/notes/sqlserver-01-followups.md` list the gaps); the grid page of a table blocked by
+another session's lock cannot be cancelled (#946). The licence of the test image (Microsoft's
+Developer edition) allows development and tests only.
+
 ## Import and export
 
 TableMax writes a table, a filtered grid, a page, some selected rows or a whole query result

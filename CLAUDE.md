@@ -1,8 +1,8 @@
 # TableMax — rules for Claude agents
 
 TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite; MongoDB
-read only) built with Tauri 2, React 19 + TypeScript and Rust. Redis, SQL Server and
-ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
+read only; SQL Server since step 1) built with Tauri 2, React 19 + TypeScript and Rust. Redis
+and ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
 portable to macOS and Windows. Three developers work on it, each with Claude Code agents:
 the work lives in GitHub issues, one issue per branch, worktree and pull request.
 
@@ -24,9 +24,11 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), distribution's
   (`distribution-01-followups.md`, `distribution-01-manual-check.md`: Linux, Mac and Windows
   checks a human must do, updates included), `team-setup.md`,
-  import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`).
+  import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`),
+  SQL Server step 1's (`sqlserver-01-followups.md`, `sqlserver-01-manual-check.md`).
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
-  `scripts/demo/`, MongoDB's `shop` from `mongo.js`), team tooling
+  `scripts/demo/`, MongoDB's `shop` from `mongo.js`, SQL Server's from `sqlserver.sql` only with
+  `TABLEMAX_DEMO_SQLSERVER=1`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,

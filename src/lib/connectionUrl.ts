@@ -144,10 +144,9 @@ export interface ParsedConnectionUrl {
 
 /**
  * The experimental engines whose URLs are taken (`AppFlags`); the stable ones always are
- * (MongoDB too since #76).
+ * (MongoDB since #76, SQL Server since #334).
  */
 export interface UrlImportFlags {
-  sqlserver?: boolean;
   redis?: boolean;
   clickhouse?: boolean;
 }
@@ -175,7 +174,6 @@ export function importConnectionUrl(
   text: string,
   flags: UrlImportFlags,
 ): { ok: ParsedConnectionUrl } | { error: string } {
-  if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.clickhouse && /^\s*clickhouse:/i.test(text)) return { error: strings.url.invalid };
   try {

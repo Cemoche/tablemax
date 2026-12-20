@@ -1,8 +1,8 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `redis,sqlserver,clickhouse`). Until Redis, SQL Server or
-//! ClickHouse leaves this state it exists for the user only when the variable names it.
-//! MongoDB left it with the first public beta (#76): it is in every build, and the variable
-//! naming `mongodb` changes nothing.
+//! (a comma-separated list such as `redis,clickhouse`). Until Redis or ClickHouse leaves this
+//! state it exists for the user only when the variable names it. MongoDB left it with the
+//! first public beta (#76) and SQL Server with its step 1 (#334): they are in every build,
+//! and the variable naming `mongodb` or `sqlserver` changes nothing.
 
 use serde::Serialize;
 
@@ -18,21 +18,6 @@ pub fn experimental_in(value: Option<&str>, feature: &str) -> bool {
 /// Whether `feature` is switched on by `TABLEMAX_EXPERIMENTAL`.
 pub fn experimental(feature: &str) -> bool {
     experimental_in(std::env::var(ENV_VAR).ok().as_deref(), feature)
-}
-
-/// Refuses a SQL Server connection while the feature is off (`enabled` is
-/// `experimental("sqlserver")`).
-pub fn ensure_sqlserver_enabled(enabled: bool) -> AppResult<()> {
-    if enabled {
-        Ok(())
-    } else {
-        Err(AppError::new(
-            ErrorKind::Invalid,
-            format!(
-                "SQL Server support is experimental and switched off; set {ENV_VAR}=sqlserver to use it"
-            ),
-        ))
-    }
 }
 
 /// Refuses a ClickHouse connection while the feature is off (`enabled` is
@@ -70,14 +55,12 @@ pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppFlags {
-    pub sqlserver: bool,
     pub clickhouse: bool,
     pub redis: bool,
 }
 
 pub fn app_flags() -> AppFlags {
     AppFlags {
-        sqlserver: experimental("sqlserver"),
         clickhouse: experimental("clickhouse"),
         redis: experimental("redis"),
     }
@@ -97,39 +80,15 @@ mod tests {
         assert!(!experimental_in(Some("mongodb2,xmongodb"), "mongodb"));
     }
 
+    /// SQL Server is no longer experimental (#334): the frontend gets no `sqlserver` flag, so
+    /// nothing can hide it, whatever the environment says (`TABLEMAX_EXPERIMENTAL=sqlserver`
+    /// is read like any unknown name: it changes nothing).
     #[test]
-    fn experimental_flag_sqlserver() {
-        assert!(experimental_in(Some("mongodb,sqlserver"), "sqlserver"));
-        assert!(experimental_in(Some(" sqlserver "), "sqlserver"));
-        assert!(experimental_in(Some("sqlserver"), "sqlserver"));
-        assert!(!experimental_in(Some("mongodb"), "sqlserver"));
-        assert!(!experimental_in(Some(""), "sqlserver"));
-        assert!(!experimental_in(None, "sqlserver"));
-        // The name is exact: not a prefix, not another spelling.
-        assert!(!experimental_in(
-            Some("sqlserver2,mssql,sqlServer,sql server"),
-            "sqlserver"
-        ));
-    }
-
-    #[test]
-    fn ensure_sqlserver_enabled_refuses_when_off() {
-        assert!(ensure_sqlserver_enabled(true).is_ok());
-        let err = ensure_sqlserver_enabled(false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(
-            err.message,
-            "SQL Server support is experimental and switched off; \
-             set TABLEMAX_EXPERIMENTAL=sqlserver to use it"
-        );
-    }
-
-    #[test]
-    fn app_flags_report_sqlserver() {
-        let flags = app_flags();
-        assert_eq!(flags.sqlserver, experimental("sqlserver"));
-        let wire = serde_json::to_value(flags).unwrap();
-        assert_eq!(wire["sqlserver"], flags.sqlserver);
+    fn sqlserver_is_not_a_flag() {
+        let wire = serde_json::to_value(app_flags()).unwrap();
+        assert!(wire.get("sqlserver").is_none(), "{wire}");
+        let wire = serde_json::to_value(AppFlags::default()).unwrap();
+        assert!(wire.get("sqlserver").is_none(), "{wire}");
     }
 
     /// MongoDB is no longer experimental (#76): the frontend gets no `mongodb` flag, so
@@ -169,7 +128,7 @@ mod tests {
         assert_eq!(
             wire,
             serde_json::json!({
-                "sqlserver": false, "clickhouse": false, "redis": true
+                "clickhouse": false, "redis": true
             })
         );
     }
