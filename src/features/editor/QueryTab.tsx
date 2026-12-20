@@ -17,7 +17,7 @@ import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
-import { exportSupported } from "../transfer/exportSupport";
+import { resultExportSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
@@ -441,7 +441,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const toggleDetails = useCallback(() => useChrome.getState().toggleRowDetails(), []);
 
   // ---- Export of a result (import / export plan, Task 11): the whole result, run again. ----
-  const exportable = exportSupported(dialect) && !capabilitiesOf(workspace).documents;
+  const exportable = resultExportSupported(dialect) && !capabilitiesOf(workspace).documents;
   const exportResult = (index: number) => {
     const req = resultExport(wsId, currentSessionId(wsId, tabId), useQueryRuns.getState().runs[tabId], index);
     if ("reason" in req) setNotice(req.reason);
