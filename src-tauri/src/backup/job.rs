@@ -1045,8 +1045,10 @@ exit 9
             stat.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')) || unsafe { libc::kill(pid, 0) } != 0
         };
         let at = Instant::now();
+        // Async sleeps: the job's task reaps the killed tool meanwhile (macOS has no /proc
+        // to tell a zombie, and `kill(pid, 0)` succeeds on one).
         while !dead(pid) && at.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(dead(pid), "shutdown killed the tool");
         assert!(matches!(events.last().await, TransferEvent::Cancelled { .. }));
