@@ -17,7 +17,14 @@
 //!   - `VerifyCa` exists for PostgreSQL only (MySQL and MariaDB connections never offer it).
 //!   - `VerifyFull` without a CA file: `pg_dump` uses `sslrootcert=system` (libpq 16 and
 //!     later; an older `pg_dump` is refused), MySQL and MariaDB tools are refused (they
-//!     cannot check against the system's roots by a flag).
+//!     cannot check against the system's roots by a flag). Not even MariaDB 11.4 or later
+//!     (#977): without a CA file Connector/C 3.4 does load the system's roots, but a failed
+//!     chain or host name check is not fatal there (`send_client_reply_packet`: only with
+//!     a CA file, or a failure other than trust / name, does it stop); it then settles for
+//!     the server's zero-configuration proof, which binds the certificate to the password
+//!     hash, not to the host name. `tests/backup_mariadb_tls.rs` shows it with the real
+//!     11.4 tool: no CA, a host the certificate does not name, a chain no system root
+//!     signs, and the dump runs; with a CA file the same name is refused.
 //!   - `VerifyFull` through the SSH relay: refused for MySQL and MariaDB (the tool dials
 //!     `127.0.0.1`: MySQL's would check the certificate against that name, MariaDB's
 //!     Connector/C 3.4 checks no name at all on a loopback address); `pg_dump` keeps
@@ -35,16 +42,20 @@
 //!       and the host name: it needs a CA file and no SSH relay (whose `127.0.0.1` fails
 //!       the name check);
 //!     - a tool 11.4 or later (Connector/C 3.4, "zero-configuration TLS") with no CA file
-//!       uses the system's roots, and accepts a certificate they refuse (self-signed, other
-//!       name) when a MariaDB server 11.4 or later proves it during the login (a hash of
-//!       the password hash, the scramble and the certificate's fingerprint, sent with the
-//!       OK packet; password plugins only: `mysql_native_password`, `ed25519`, `parsec`).
-//!       So without a CA and without SSH it is refused unless the server is MariaDB 11.4
-//!       or later; a login that cannot prove it (another plugin, an empty password) is
-//!       refused by the tool itself, never run in clear text;
+//!       does NOT verify the certificate against a CA or the host name: a failed chain or
+//!       name check is not fatal without a CA file (#977, checked with 3.4.9), and the
+//!       certificate is accepted when a MariaDB server 11.4 or later proves it during the
+//!       login (a hash of the password hash, the scramble and the certificate's
+//!       fingerprint, sent with the OK packet; password plugins only:
+//!       `mysql_native_password`, `ed25519`, `parsec`): that binds it to a server that knows
+//!       the password hash, not to the host name. TLS stays enforced (a server without it
+//!       is refused). So without a CA and without SSH it is refused unless the server is
+//!       MariaDB 11.4 or later; a login that cannot prove it (another plugin, an empty
+//!       password) is refused by the tool itself, never run in clear text;
 //!     - through the SSH relay, Connector/C 3.4 treats `127.0.0.1` as local: from 3.4.2
-//!       (MariaDB 11.4.4) no host name is checked there and the chain only with a CA file,
-//!       which is the app's `Require` with TLS still enforced; 3.4.0 and 3.4.1 (11.4.1 to
+//!       (MariaDB 11.4.4) no host name is checked there and the chain only with a CA file:
+//!       without one the certificate is not checked at all, TLS is still enforced, which
+//!       is the app's `Require`; 3.4.0 and 3.4.1 (11.4.1 to
 //!       11.4.3) still check the name there, and the tool refuses a certificate that does
 //!       not name `127.0.0.1`.
 //!
@@ -150,8 +161,9 @@ const MYSQL_SSL_MODE_SINCE: Version = v(5, 7, 11);
 /// checks the server certificate (never for `--ssl` alone).
 const MARIADB_TLS_ENFORCED_SINCE: Version = v(10, 2, 0);
 /// MariaDB's clients and servers from 11.4 (Connector/C 3.4): without a CA file the client
-/// accepts a certificate the server proves during a password login (zero-configuration TLS),
-/// and checks no host name on `127.0.0.1` (the SSH relay).
+/// verifies no chain and no host name, and accepts a certificate the server proves during a
+/// password login (zero-configuration TLS); on `127.0.0.1` (the SSH relay) it checks no
+/// host name, and no chain without a CA file. TLS stays enforced either way.
 const MARIADB_ZERO_CONFIG_TLS_SINCE: Version = v(11, 4, 0);
 /// The oldest `pg_dump` used: libpq's `gssencmode` appeared in 12.
 pub const PG_DUMP_MIN_MAJOR: u32 = 12;
@@ -547,9 +559,9 @@ fn mariadb_require_check(i: &ArgsInput, tool: &str, with_ca: bool) -> AppResult<
         return Ok(());
     }
     Err(invalid(format!(
-        "{tool} checks the server certificate, and without a CA certificate file only a \
-         MariaDB server 11.4 or later can prove it: set a CA certificate file for this \
-         connection"
+        "{tool} keeps TLS required only when it can accept the server certificate: \
+         without a CA certificate file, only a MariaDB server 11.4 or later proves it \
+         during the login: set a CA certificate file for this connection"
     )))
 }
 
