@@ -29,6 +29,12 @@ pub enum SaveKind {
     /// A diagram image (`transfer::image`).
     Png,
     Svg,
+    /// A database backup (`backup`): `pg_dump`'s custom archive.
+    Dump,
+    /// A gzipped plain SQL backup.
+    SqlGz,
+    /// A copy of a SQLite database.
+    Sqlite,
 }
 
 impl SaveKind {
@@ -40,6 +46,9 @@ impl SaveKind {
             SaveKind::Sql => "sql",
             SaveKind::Png => "png",
             SaveKind::Svg => "svg",
+            SaveKind::Dump => "dump",
+            SaveKind::SqlGz => "sql.gz",
+            SaveKind::Sqlite => "sqlite",
         }
     }
 }
@@ -52,6 +61,9 @@ pub fn save_filters(kind: SaveKind) -> &'static [DialogFilter] {
         SaveKind::Sql => &[("SQL files", &["sql"])],
         SaveKind::Png => &[("PNG images", &["png"])],
         SaveKind::Svg => &[("SVG images", &["svg"])],
+        SaveKind::Dump => &[("PostgreSQL archives", &["dump"])],
+        SaveKind::SqlGz => &[("Gzipped SQL files", &["sql.gz"])],
+        SaveKind::Sqlite => &[("SQLite databases", &["sqlite", "db"])],
     }
 }
 
@@ -169,6 +181,16 @@ pub async fn pick_open(app: &AppHandle) -> AppResult<Option<PathBuf>> {
         dialog = dialog.add_filter(*name, extensions);
     }
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
+        .await
+        .map_err(AppError::from)?;
+    into_path(picked)
+}
+
+/// The native folder dialog (a folder of backup tools), attached to `window` (the one the
+/// command came from), run off the async threads. `None` when cancelled.
+pub async fn pick_folder(window: &tauri::Window) -> AppResult<Option<PathBuf>> {
+    let dialog = window.dialog().file().set_parent(window);
+    let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_folder())
         .await
         .map_err(AppError::from)?;
     into_path(picked)
@@ -299,6 +321,15 @@ mod tests {
         assert_eq!(suggested_name("orders-neighbours", SaveKind::Svg), "orders-neighbours.svg");
     }
 
+    /// The backup files (backup plan Task 6): `<base>-<stamp>.<ext>`.
+    #[test]
+    fn backup_names_and_filters() {
+        assert_eq!(suggested_name("shop-20261220-101500", SaveKind::Dump), "shop-20261220-101500.dump");
+        assert_eq!(suggested_name("shop-20261220-101500", SaveKind::SqlGz), "shop-20261220-101500.sql.gz");
+        assert_eq!(suggested_name("app-20261220-101500", SaveKind::Sqlite), "app-20261220-101500.sqlite");
+        assert_eq!(save_filters(SaveKind::SqlGz)[0].1, &["sql.gz"][..]);
+    }
+
     #[test]
     fn save_filters_per_kind() {
         let exts = |k| {
@@ -318,6 +349,9 @@ mod tests {
             SaveKind::Sql,
             SaveKind::Png,
             SaveKind::Svg,
+            SaveKind::Dump,
+            SaveKind::SqlGz,
+            SaveKind::Sqlite,
         ];
         for k in all {
             // The proposed name matches the dialog's filter.
