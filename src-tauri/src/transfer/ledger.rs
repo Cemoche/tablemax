@@ -423,7 +423,12 @@ mod tests {
         l.sweep(&|_| false);
         assert!(records(&l).is_empty());
 
-        // A crash: nothing runs the drop or the exit.
+        // A crash: nothing runs the drop or the exit. (Not on Windows: there the leaked
+        // handle, which shares no delete, would keep the file; a crashed process holds none.
+        // The sweep itself is checked on every system by the tests above.)
+        if cfg!(windows) {
+            return;
+        }
         let t = Transfers::new();
         t.set_ledger(l.clone());
         let job = t.begin("w", JobKind::Export).unwrap();
