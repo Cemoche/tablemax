@@ -347,3 +347,35 @@ Le plan ne dépend d'aucune réponse ; chacune changerait une tâche précise.
   déterministe et bornée (tests du plan).
 - La structure exacte des composants de `src/features/diagram/` au-delà des fichiers que le plan
   nomme.
+
+## 10. Amendement du 2026-12-20 : ce qui a été construit (étape 1, Task 15, #349)
+
+L'étape 1 est entièrement fusionnée (liste des pull requests dans
+`docs/notes/er-diagrams-01-followups.md`). Ce qui diffère du texte ci-dessus :
+
+- **Export, « Copy path »** (§3 « Export », §5.6) : la commande `diagram_export_save` ne renvoie
+  que le nom du fichier et sa taille (`SavedFile { fileName, bytes }`), jamais le chemin complet
+  (revue de sécurité de #562). Le bouton « Copy path » n'existe donc pas ; l'export dit
+  « Saved <nom> », sans le dossier.
+- **Export, SVG** : chaque texte de table est dans son propre `<svg>` imbriqué de la taille de la
+  boîte, avec `overflow="hidden"` (#712), pour qu'un visionneur sans la police de l'application ne
+  déborde pas ; seuls `svg`, `title`, `g`, `rect`, `path` et `text` sont émis, avec une liste fixe
+  de noms d'attributs.
+- **Export, PNG** : dessiné par morceaux de 100 tables, avec une ligne « Rendering… n / N » et
+  Cancel ; l'échelle est de 2 pixels image par pixel CSS quel que soit `devicePixelRatio`.
+- **Positions** (§5.5) : chaque entrée garde aussi la taille de chaque boîte ; une boîte dont la
+  taille a changé (Keys Only, colonnes ajoutées) est déplacée à droite si elle chevauche une autre,
+  avec une ligne qui le dit (#559). Plafonds de taille des entrées (4 000 positions, 1 M de
+  caractères par entrée, 1,5 M au total).
+- **Lecture** (§5.1, §5.2) : les lecteurs des trois moteurs partagent des limites communes
+  (`GraphLimits` : 2 000 tables, 200 000 colonnes, 50 000 liens, 32 Mio de noms, 30 s pour la
+  lecture entière) et un seul crochet de test (`Session::schema_graph_limited`, #570).
+- **Clavier et lecteurs d'écran** (§3) : la zone est un `listbox` dont la seule option rendue est
+  la table qui a le focus (`aria-activedescendant`), pas un `role="img"` ; la région `aria-live`
+  répète un message identique en ajoutant une espace insécable (#726).
+- **Performance** : le modèle est construit par tranches qui rendent la main à l'interface et les
+  liens sont indexés en grille (#836, #805).
+- **Activation** : `diagrams` suit le pilote (vrai pour PostgreSQL, MySQL, MariaDB et SQLite,
+  faux pour MongoDB) sans `TABLEMAX_EXPERIMENTAL`. Le drapeau n'était pas lu seulement par le
+  manager (`diagrams_on`) : les commandes `schema_graph` et `diagram_export_save` le lisaient aussi
+  (`ensure_diagrams_enabled`) ; les deux garde-fous partent avec lui. `flags.rs` ne change pas.
