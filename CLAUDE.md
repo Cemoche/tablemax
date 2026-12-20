@@ -24,6 +24,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), distribution's
   (`distribution-01-followups.md`, `distribution-01-manual-check.md`: Linux, Mac and Windows
   checks a human must do, updates included), `team-setup.md`,
+  ER diagrams step 1's (`er-diagrams-01-followups.md`, `er-diagrams-01-manual-check.md`),
   import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`),
   SQL Server step 1's (`sqlserver-01-followups.md`, `sqlserver-01-manual-check.md`).
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
