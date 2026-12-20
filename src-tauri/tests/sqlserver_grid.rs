@@ -948,3 +948,118 @@ async fn cell_value_loads_whole_text_by_key() {
         f.drop_all().await;
     }
 }
+
+/// A cell as the grid shows it (`src/features/grid/cellContent.ts`): a float through
+/// `shortFloat` (whole numbers up to 2^53 in digits, else 15 significant digits without
+/// trailing zeros; only that range is used here), everything else as its text.
+fn displayed(v: &CellValue) -> Option<String> {
+    Some(match v {
+        CellValue::Null => return None,
+        CellValue::Int(n) => n.to_string(),
+        CellValue::Float(n) if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 => {
+            format!("{}", *n as i64)
+        }
+        CellValue::Float(n) => {
+            assert!((1e-6..1e15).contains(&n.abs()), "{n} is outside the tested range");
+            let rounded: f64 = format!("{n:.14e}").parse().unwrap();
+            format!("{rounded}")
+        }
+        CellValue::BigInt(s) | CellValue::Decimal(s) | CellValue::Text(s) | CellValue::Temporal(s) => {
+            s.clone()
+        }
+        other => panic!("not expected here: {other:?}"),
+    })
+}
+
+/// #456: a "contains" search over float, real, money, xml, uniqueidentifier and the date
+/// types finds the text the grid shows (the server's own CAST keeps 6 float digits and 2
+/// money decimals), on one column and over all columns.
+#[tokio::test]
+async fn contains_finds_the_text_the_grid_shows_for_each_type() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        f.run(
+            "CREATE TABLE $s.vals (
+               id int NOT NULL PRIMARY KEY,
+               f float NULL, r real NULL, m money NULL, sm smallmoney NULL, x xml NULL,
+               g uniqueidentifier NULL, sdt smalldatetime NULL, dto datetimeoffset(3) NULL
+             );
+             INSERT INTO $s.vals VALUES
+               (1, 3.14159265358979, 0.1, 1234.5678, 214748.3647, N'<a>hello</a>',
+                '6f9619ff-8b86-d011-b42d-00c04fc964ff', '2024-01-31T10:01:00',
+                '2024-01-31T10:00:00.123+01:00'),
+               (2, 2.675, 1.0000001, -0.0001, 1.5, N'<b x=\"1\">a b</b>', NULL, NULL, NULL),
+               (3, 0.1e0 + 0.2e0, 123456789, 3, NULL, CONVERT(xml, N'<c>   </c>', 1), NULL, NULL, NULL),
+               (4, 15.3, -2.5, NULL, NULL, NULL, NULL, NULL, NULL),
+               (5, -0.000123456789, 16777216, NULL, NULL, NULL, NULL, NULL, NULL),
+               (6, 123456789012.345, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+               (7, 9007199254740991, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+               (8, 1.0000000000000002, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+               (9, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);",
+        )
+        .await;
+        let s = session(url).await;
+        let info = s.table_info(&f.obj("vals")).await.unwrap();
+        let all = |filters| page(f.obj("vals"), filters);
+        let stmt = build_page(D, &info, &all(vec![])).unwrap();
+        let set = s.query(&stmt).await.unwrap();
+        let at = |name: &str| set.columns.iter().position(|c| c.name == name).unwrap();
+
+        // What the grid shows for the values of the issue and the tricky ones.
+        let shown = |id: usize, col: &str| displayed(&set.rows[id - 1][at(col)]).unwrap();
+        assert_eq!(shown(1, "f"), "3.14159265358979");
+        assert_eq!(shown(2, "f"), "2.675");
+        assert_eq!(shown(3, "f"), "0.3");
+        assert_eq!(shown(8, "f"), "1");
+        assert_eq!(shown(3, "r"), "123456790");
+        assert_eq!(shown(1, "m"), "1234.5678");
+        assert_eq!(shown(1, "g"), "6F9619FF-8B86-D011-B42D-00C04FC964FF");
+        assert_eq!(shown(1, "sdt"), "2024-01-31 10:01:00");
+
+        // Every cell is found by its whole displayed text and by a part of it, on its
+        // column and over all columns.
+        for (row, values) in set.rows.iter().enumerate() {
+            let id = int_of(&values[at("id")]);
+            for col in ["f", "r", "m", "sm", "x", "g", "sdt", "dto"] {
+                let Some(text) = displayed(&values[at(col)]) else { continue };
+                let chars: Vec<char> = text.chars().collect();
+                let mut probes = vec![text.clone()];
+                if chars.len() > 2 {
+                    probes.push(chars[1..chars.len() - 1].iter().collect());
+                }
+                for probe in probes {
+                    for flt in [
+                        filter(Some(col), FilterOp::Contains, &[&probe]),
+                        filter(None, FilterOp::Contains, &[&probe]),
+                    ] {
+                        let label = format!("row {} {col} shows {text:?}: {flt:?}", row + 1);
+                        assert!(ids(&s, &info, &all(vec![flt])).await.contains(&id), "{label}");
+                    }
+                }
+            }
+        }
+
+        // Only what is on screen: not the server's 17 digits, not its 2 money decimals,
+        // and the user's `_` is no wildcard.
+        let cases: Vec<(Filter, Vec<i64>)> = vec![
+            (filter(Some("f"), FilterOp::Contains, &["3.1415926"]), vec![1]),
+            (filter(Some("f"), FilterOp::Contains, &["2.67499"]), vec![]),
+            (filter(Some("f"), FilterOp::Contains, &["0.30000000000000004"]), vec![]),
+            (filter(Some("f"), FilterOp::Contains, &["e+"]), vec![]),
+            (filter(Some("r"), FilterOp::Contains, &["0.100000001"]), vec![]),
+            (filter(Some("m"), FilterOp::Contains, &["1234.5678"]), vec![1]),
+            (filter(Some("m"), FilterOp::Contains, &["3.0000"]), vec![3]),
+            (filter(Some("sm"), FilterOp::Contains, &["1_5"]), vec![]),
+            (filter(Some("x"), FilterOp::Contains, &["hello"]), vec![1]),
+            (filter(Some("g"), FilterOp::Contains, &["8B86-D011"]), vec![1]),
+            (filter(None, FilterOp::Contains, &["1234.5678"]), vec![1]),
+            (filter(Some("f"), FilterOp::NotContains, &["3.14"]), vec![2, 3, 4, 5, 6, 7, 8, 9]),
+        ];
+        for (flt, expected) in cases {
+            let label = format!("{flt:?}");
+            assert_eq!(ids(&s, &info, &all(vec![flt])).await, expected, "{label}");
+        }
+        f.drop_all().await;
+    }
+}
