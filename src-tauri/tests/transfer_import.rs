@@ -432,7 +432,9 @@ fn finished_rows(k: DriverKind, e: &TransferEvent) -> u64 {
 
 fn failure(k: DriverKind, e: TransferEvent) -> (Option<u64>, AppError) {
     match e {
-        TransferEvent::Failed { rows, line, error } => {
+        TransferEvent::Failed {
+            rows, line, error, ..
+        } => {
             assert_eq!(rows, 0, "{k:?}");
             (line, error)
         }

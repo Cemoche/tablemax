@@ -9,7 +9,9 @@
 //! cancellable (`transfer_cancel`, workspace close, app exit), reporting
 //! [`TransferEvent`]s — `progress` at most every [`PROGRESS_EVERY`], then exactly one
 //! final event (`finished`, `failed` or `cancelled`). An export writes a hidden part file
-//! next to the chosen one and renames it only once complete ([`file`]).
+//! next to the chosen one and renames it only once complete ([`file`]). A database backup
+//! (`crate::backup`) is a job of the same registry (`JobKind::Backup`) and adds a `step` to
+//! its progress and the tool's `log` to its final event.
 
 pub mod csv_in;
 pub mod ddl;
@@ -45,24 +47,34 @@ pub const PROGRESS_EVERY: Duration = Duration::from_millis(200);
     rename_all_fields = "camelCase"
 )]
 pub enum TransferEvent {
-    /// `bytes`: written (export) or read (import); `total_bytes`: the file size when known
-    /// (import).
+    /// `bytes`: written (export, backup) or read (import); `total_bytes`: the file size when
+    /// known (import, a SQLite backup, a backup's compression). `step`: what a backup is
+    /// doing ("Compressing"…; a new step may start its byte count again); never sent by an
+    /// export or an import.
     Progress {
         rows: u64,
         bytes: u64,
         total_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step: Option<String>,
     },
-    /// `notes`: things the user should know about a complete transfer.
+    /// `notes`: things the user should know about a complete transfer. `log`: a backup's
+    /// tool log (last stderr lines, password scrubbed); absent when empty.
     Finished {
         rows: u64,
         bytes: u64,
         notes: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        log: Vec<String>,
     },
-    /// `line`: the file line the failure is about (import), 1 = the first line.
+    /// `line`: the file line the failure is about (import), 1 = the first line. `log`: as
+    /// in `Finished`.
     Failed {
         rows: u64,
         line: Option<u64>,
         error: AppError,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        log: Vec<String>,
     },
     Cancelled {
         rows: u64,
@@ -95,6 +107,7 @@ mod tests {
                 rows: 3,
                 line: Some(7),
                 error: AppError::new(ErrorKind::Query, "bad value"),
+                log: vec![],
             }),
             serde_json::json!({"event": "failed", "data": {"rows": 3, "line": 7,
                 "error": {"kind": "query", "message": "bad value"}}})
@@ -104,6 +117,7 @@ mod tests {
                 rows: 256,
                 bytes: 65536,
                 total_bytes: None,
+                step: None,
             }),
             serde_json::json!({"event": "progress",
                 "data": {"rows": 256, "bytes": 65536, "totalBytes": null}})
@@ -113,6 +127,7 @@ mod tests {
                 rows: 2,
                 bytes: 10,
                 notes: vec!["1 selected row no longer exists".into()],
+                log: vec![],
             }),
             serde_json::json!({"event": "finished", "data": {"rows": 2, "bytes": 10,
                 "notes": ["1 selected row no longer exists"]}})
@@ -120,6 +135,38 @@ mod tests {
         assert_eq!(
             j(TransferEvent::Cancelled { rows: 0 }),
             serde_json::json!({"event": "cancelled", "data": {"rows": 0}})
+        );
+        // A backup's step and tool log: absent when empty (export and import unchanged
+        // above), present otherwise.
+        assert_eq!(
+            j(TransferEvent::Progress {
+                rows: 0,
+                bytes: 4096,
+                total_bytes: Some(8192),
+                step: Some("Compressing".into()),
+            }),
+            serde_json::json!({"event": "progress", "data": {"rows": 0, "bytes": 4096,
+                "totalBytes": 8192, "step": "Compressing"}})
+        );
+        assert_eq!(
+            j(TransferEvent::Finished {
+                rows: 0,
+                bytes: 10,
+                notes: vec![],
+                log: vec!["pg_dump: dumping contents of table \"public.t\"".into()],
+            }),
+            serde_json::json!({"event": "finished", "data": {"rows": 0, "bytes": 10,
+                "notes": [], "log": ["pg_dump: dumping contents of table \"public.t\""]}})
+        );
+        assert_eq!(
+            j(TransferEvent::Failed {
+                rows: 0,
+                line: None,
+                error: AppError::new(ErrorKind::Auth, "password refused"),
+                log: vec!["a".into(), "b".into()],
+            }),
+            serde_json::json!({"event": "failed", "data": {"rows": 0, "line": null,
+                "error": {"kind": "auth", "message": "password refused"}, "log": ["a", "b"]}})
         );
         assert_eq!(
             serde_json::to_value(TransferStart {

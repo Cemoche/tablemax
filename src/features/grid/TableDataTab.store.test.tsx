@@ -45,6 +45,7 @@ const rustCaps = (kind: DriverKind): Capabilities => ({
   diagrams: false,
   users: false,
   processes: false,
+  backup: false,
 });
 const dialectOf: Record<string, Dialect> = { postgres: "postgres", mySql: "mySql", mariaDb: "mySql", sqlite: "sqlite" };
 const cfg = (kind: DriverKind): ConnectionConfig => ({

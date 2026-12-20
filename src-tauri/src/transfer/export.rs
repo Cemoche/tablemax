@@ -1330,6 +1330,7 @@ async fn run_result_job(
                 rows: done,
                 bytes,
                 notes: Vec::new(),
+                log: Vec::new(),
             },
             Err(e) => failed(done, e),
         },
@@ -1485,6 +1486,7 @@ impl Drop for FinalEvent {
                 rows: self.rows.load(SeqCst),
                 line: None,
                 error: AppError::new(ErrorKind::Io, STOPPED_UNEXPECTEDLY),
+                log: Vec::new(),
             });
         }
     }
@@ -1514,6 +1516,7 @@ pub(super) fn failed(rows: u64, error: AppError) -> TransferEvent {
         rows,
         line: None,
         error: bounded(error),
+        log: Vec::new(),
     }
 }
 
@@ -1544,6 +1547,7 @@ async fn run_job(
                 rows: done,
                 bytes,
                 notes,
+                log: Vec::new(),
             },
             Err(e) => failed(done, e),
         },
@@ -2036,6 +2040,7 @@ impl Run<'_> {
                     rows: self.rows.load(SeqCst),
                     bytes: self.bytes,
                     total_bytes: None,
+                    step: None,
                 });
             }
         }

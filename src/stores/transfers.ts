@@ -14,10 +14,13 @@ export const PROGRESS_FLUSH_MS = 250;
 
 export type TransferStatus = "running" | "finished" | "failed" | "cancelled";
 
+/** transfer/jobs.rs JobKind. */
+export type TransferKind = "export" | "import" | "backup";
+
 export interface Transfer {
   jobId: string;
   workspaceId: string;
-  kind: "export" | "import";
+  kind: TransferKind;
   /** Display title, built by the caller. May hold a table name: data, shown as text only. */
   title: string;
   fileName: string;
@@ -30,6 +33,10 @@ export interface Transfer {
   line: number | null;
   error: AppError | null;
   notes: string[];
+  /** What a backup is doing (its last progress' `step`); null for an export or an import. */
+  step: string | null;
+  /** A backup's tool log (last stderr lines, password scrubbed), from its final event. */
+  log: string[];
   startedAt: number;
   endedAt: number | null;
   /** Cancel was asked and the final event has not come yet. */
@@ -73,7 +80,7 @@ type ProgressData = Extract<TransferEvent, { event: "progress" }>["data"];
 interface TransfersState {
   /** Oldest first. Per application: not tied to a tab, a pane or the shown workspace. */
   transfers: Transfer[];
-  started: (meta: { workspaceId: string; kind: "export" | "import"; title: string }, start: TransferStart) => void;
+  started: (meta: { workspaceId: string; kind: TransferKind; title: string }, start: TransferStart) => void;
   applyEvent: (jobId: string, e: TransferEvent) => void;
   cancel: (jobId: string) => Promise<void>;
   dismiss: (jobId: string) => void;
@@ -93,9 +100,12 @@ interface TransfersState {
 const pending = new Map<string, ProgressData>();
 let timer: ReturnType<typeof setTimeout> | null = null;
 
-/** Is `a` newer than `b` (progress counters only grow: an older or equal one is dropped)? */
-const newer = (a: ProgressData, b: { rows: number; bytes: number }) =>
-  a.rows > b.rows || (a.rows === b.rows && a.bytes > b.bytes);
+/**
+ * Is `a` newer than `b`? Within one step counters only grow (an older or equal one is
+ * dropped); a backup's new step may start its byte count again, so a change of step is newer.
+ */
+const newer = (a: ProgressData, b: { rows: number; bytes: number; step?: string | null }) =>
+  (a.step ?? null) !== (b.step ?? null) || a.rows > b.rows || (a.rows === b.rows && a.bytes > b.bytes);
 
 function flush() {
   timer = null;
@@ -106,7 +116,7 @@ function flush() {
     transfers: s.transfers.map((t) => {
       const p = batch.get(t.jobId);
       if (!p || t.status !== "running" || !newer(p, t)) return t;
-      return { ...t, rows: p.rows, bytes: p.bytes, totalBytes: p.totalBytes };
+      return { ...t, rows: p.rows, bytes: p.bytes, totalBytes: p.totalBytes, step: p.step ?? t.step };
     }),
   }));
 }
@@ -150,6 +160,8 @@ export const useTransfers = create<TransfersState>((set, get) => ({
       line: null,
       error: null,
       notes: [],
+      step: null,
+      log: [],
       startedAt: Date.now(),
       endedAt: null,
       cancelling: false,
@@ -174,9 +186,9 @@ export const useTransfers = create<TransfersState>((set, get) => ({
     const endedAt = Date.now();
     const done: Partial<Transfer> =
       e.event === "finished"
-        ? { status: "finished", rows: e.data.rows, bytes: e.data.bytes, notes: e.data.notes }
+        ? { status: "finished", rows: e.data.rows, bytes: e.data.bytes, notes: e.data.notes, log: e.data.log ?? [] }
         : e.event === "failed"
-          ? { status: "failed", rows: e.data.rows, line: e.data.line, error: e.data.error }
+          ? { status: "failed", rows: e.data.rows, line: e.data.line, error: e.data.error, log: e.data.log ?? [] }
           : { status: "cancelled", rows: e.data.rows };
     set((s) => ({
       transfers: prune(
