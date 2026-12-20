@@ -35,12 +35,12 @@ use tokio::task::JoinHandle;
 
 use super::catalog::Catalog;
 use super::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession};
-use super::tls::SslMode;
+use super::tls::TlsState;
 use super::{AnySession, Canceller, ConnectParams, DbObject, ObjectRef, RowCount, SessionBase};
 use crate::error::{AppError, AppResult, ErrorKind, withhold_if_password};
 use key::is_format;
 use server::ServerInfo;
-use stream::{GuardReport, RESP_LIMITS, RedisIo, RespGuard, Violation};
+use stream::{GuardReport, Opened, RESP_LIMITS, RespGuard, Violation};
 
 /// Bound on the Redis handshake and the questions asked right after it (spec R18); the
 /// stream and its TLS handshake have their own bounds (`relay::CONNECT_TIMEOUT`,
@@ -310,6 +310,8 @@ pub struct RedisSession {
     /// The database of the connection settings.
     db: u32,
     report: GuardReport,
+    /// What the stream's handshake negotiated ([`Opened::tls`], #709).
+    tls: TlsState,
     /// The database the connection is on, as far as a checked `SELECT` reply says; `None`
     /// when unknown. Held by a call for all its rounds: the calls take turns
     /// ([`Self::pipeline`]).
@@ -348,19 +350,16 @@ impl RedisSession {
     pub async fn connect(p: &ConnectParams) -> AppResult<RedisSession> {
         let db = database_index(p.database.as_deref())?;
         let creds = Credentials::of(p);
-        let io = stream::open(p).await?;
-        let tls = p.ssl.mode != SslMode::Disable;
-        RedisSession::start(io, db, creds, tls).await
+        let opened = stream::open(p).await?;
+        RedisSession::start(opened, db, creds).await
     }
 
-    /// The handshake on `io`, a stream already open (TLS done when `tls`), within
-    /// [`HANDSHAKE_TIMEOUT`]. Dropping the future drops the stream and stops everything.
-    async fn start(
-        io: Box<dyn RedisIo>,
-        db: u32,
-        creds: Credentials,
-        tls: bool,
-    ) -> AppResult<RedisSession> {
+    /// The handshake on `opened`, a stream already open (TLS done unless its state is
+    /// `Off`), within [`HANDSHAKE_TIMEOUT`]. Dropping the future drops the stream and
+    /// stops everything.
+    async fn start(opened: Opened, db: u32, creds: Credentials) -> AppResult<RedisSession> {
+        let Opened { io, tls: state } = opened;
+        let tls = state != TlsState::Off;
         let (guarded, report) = RespGuard::new(io, !tls, RESP_LIMITS);
         let info = connection_info(db, &creds);
         let password = creds.password.as_deref();
@@ -413,6 +412,7 @@ impl RedisSession {
             databases,
             db,
             report,
+            tls: state,
             // Unknown: the first call selects its database (alone) and checks the reply.
             selected: tokio::sync::Mutex::new(None),
         })
@@ -664,6 +664,10 @@ impl SessionBase for RedisSession {
         self.shared.is_stopped() || self.shared.ended.load(Ordering::SeqCst)
     }
 
+    fn tls_state(&self) -> TlsState {
+        self.tls
+    }
+
     /// Nothing to complete: Redis has no tables nor columns.
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
         self.schema_db(schema)?;
@@ -700,6 +704,8 @@ impl KeyValueSession for RedisSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::tls::SslMode;
+    use stream::RedisIo;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -821,6 +827,14 @@ mod tests {
         (Box::new(client), seen)
     }
 
+    /// A clear-text stream.
+    fn plain(io: Box<dyn RedisIo>) -> Opened {
+        Opened {
+            io,
+            tls: TlsState::Off,
+        }
+    }
+
     /// A RESP bulk string.
     fn bulk(text: &str) -> Vec<u8> {
         format!("${}\r\n{text}\r\n", text.len()).into_bytes()
@@ -864,7 +878,7 @@ mod tests {
             user: Some("app".into()),
             password: Some("pw".into()),
         };
-        let s = RedisSession::start(io, 3, creds, false).await.unwrap();
+        let s = RedisSession::start(plain(io), 3, creds).await.unwrap();
         assert_eq!(s.server_version(), "Redis 7.4.1");
         assert_eq!(s.list_schemas().await.unwrap().len(), 20);
         assert_eq!(s.list_databases().await.unwrap()[19], "db19");
@@ -909,6 +923,28 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::ConnectionLost);
     }
 
+    /// #709: the session reports what its stream negotiated (#612), for every mode Redis
+    /// takes.
+    #[tokio::test]
+    async fn the_session_reports_its_negotiated_tls_state() {
+        let cases = [
+            (SslMode::Disable, TlsState::Off),
+            (SslMode::Require, TlsState::Unverified),
+            (SslMode::VerifyCa, TlsState::VerifiedCa),
+            (SslMode::VerifyFull, TlsState::Verified),
+        ];
+        for (mode, want) in cases {
+            let (io, _) = fake(redis7);
+            let opened = stream::Opened {
+                io,
+                tls: TlsState::negotiated(mode, mode != SslMode::Disable),
+            };
+            let s = RedisSession::start(opened, 0, no_creds()).await.unwrap();
+            assert_eq!(SessionBase::tls_state(&s), want, "{mode:?}");
+            s.close().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn no_auth_without_a_password_and_old_servers_fall_back() {
         // Redis 5: no HELLO, no CONFIG for this user; INFO answers.
@@ -924,7 +960,7 @@ mod tests {
                 _ => b"+OK\r\n".to_vec(),
             })
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         assert_eq!(s.server_version(), "Redis 5.0.14");
         assert_eq!(s.list_schemas().await.unwrap().len(), 41);
         let seen = seen.lock().unwrap();
@@ -951,7 +987,14 @@ mod tests {
             user: Some("app".into()),
             password: Some("pw-x".into()),
         };
-        let e = RedisSession::start(io, 7, creds, tls).await.unwrap_err();
+        let tls = if tls {
+            TlsState::Unverified
+        } else {
+            TlsState::Off
+        };
+        let e = RedisSession::start(Opened { io, tls }, 7, creds)
+            .await
+            .unwrap_err();
         assert!(!e.message.contains("pw-x"), "{}", e.message);
         e
     }
@@ -1067,7 +1110,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_returns_at_once_and_marks_lost() {
         let (io, _) = fake(|c| if c[0] == b"TYPE" { None } else { redis7(c) });
-        let s = Arc::new(RedisSession::start(io, 0, no_creds(), false).await.unwrap());
+        let s = Arc::new(RedisSession::start(plain(io), 0, no_creds()).await.unwrap());
         let busy = {
             let s = s.clone();
             tokio::spawn(async move { s.count_rows(&obj("db0", "k"), 0).await })
@@ -1088,7 +1131,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_call_without_answer_closes_the_connection_at_the_bound() {
         let (io, _) = fake(|c| if c[0] == b"TYPE" { None } else { redis7(c) });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let start = tokio::time::Instant::now();
         let e = s.count_rows(&obj("db0", "k"), 0).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
@@ -1106,7 +1149,7 @@ mod tests {
                 redis7(c)
             }
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let e = s.count_rows(&obj("db0", "k"), 0).await.unwrap_err();
         assert_eq!(
             (e.kind, e.message),
@@ -1137,7 +1180,7 @@ mod tests {
                 redis7(c)
             }
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let kind = |r: AppResult<RowCount>| r.unwrap_err().kind;
         assert_eq!(
             kind(s.count_rows(&obj("db99", "k"), 0).await),
@@ -1188,7 +1231,7 @@ mod tests {
                     redis7(c)
                 }
             });
-            let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+            let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
             // The connection last used database 0.
             s.count_rows(&obj("db0", "victim"), 0).await.unwrap();
             let unlink = command("UNLINK", &[b"victim"]);
@@ -1240,7 +1283,7 @@ mod tests {
             }
             redis7(c)
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         s.pipeline(3, &[get("a")]).await.unwrap();
         s.pipeline(0, &[get("b")]).await.unwrap();
         let unlink = command("UNLINK", &[b"a"]);
@@ -1263,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn calls_on_the_same_database_select_it_once() {
         let (io, seen) = fake(redis7);
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         s.pipeline(5, &[get("a")]).await.unwrap();
         s.pipeline(5, &[get("b"), get("c")]).await.unwrap();
         assert_eq!(names(&seen)[4..], ["SELECT 5", "GET a", "GET b", "GET c"]);
@@ -1279,7 +1322,7 @@ mod tests {
     async fn a_new_connection_selects_again() {
         for _ in 0..2 {
             let (io, seen) = fake(redis7);
-            let s = RedisSession::start(io, 3, no_creds(), false).await.unwrap();
+            let s = RedisSession::start(plain(io), 3, no_creds()).await.unwrap();
             s.pipeline(3, &[get("a")]).await.unwrap();
             let names = names(&seen);
             assert_eq!(names[0], "SELECT 3", "the handshake's");
@@ -1304,7 +1347,7 @@ mod tests {
             }
             redis7(c)
         });
-        let s = Arc::new(RedisSession::start(io, 0, no_creds(), false).await.unwrap());
+        let s = Arc::new(RedisSession::start(plain(io), 0, no_creds()).await.unwrap());
         let mut calls = Vec::new();
         for i in 0..40u32 {
             let s = s.clone();
@@ -1350,7 +1393,7 @@ mod tests {
                 _ => return redis7(c),
             })
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let scan = KeyScan {
             cursor: "0".into(),
             search: "user".into(),
@@ -1398,7 +1441,7 @@ mod tests {
                 _ => return redis7(c),
             })
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let info = s.key_info(2, b"l").await.unwrap();
         assert_eq!(
             info,
@@ -1430,7 +1473,7 @@ mod tests {
                 _ => return redis7(c),
             })
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         assert!(s.delete_key(1, b"k").await.unwrap());
         assert!(!s.delete_key(1, b"other").await.unwrap());
         let seen = names(&seen);
@@ -1445,7 +1488,7 @@ mod tests {
                 redis7(c)
             }
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let e = s.delete_key(0, b"k").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query);
         assert!(e.message.starts_with("NOPERM"), "{}", e.message);
@@ -1456,7 +1499,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_during_unlink_returns_and_loses_the_session() {
         let (io, seen) = fake(|c| if c[0] == b"UNLINK" { None } else { redis7(c) });
-        let s = Arc::new(RedisSession::start(io, 0, no_creds(), false).await.unwrap());
+        let s = Arc::new(RedisSession::start(plain(io), 0, no_creds()).await.unwrap());
         let busy = {
             let s = s.clone();
             tokio::spawn(async move { s.delete_key(0, b"k").await })
@@ -1492,7 +1535,7 @@ mod tests {
                 redis7(c)
             }
         });
-        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let s = RedisSession::start(plain(io), 0, no_creds()).await.unwrap();
         let e = s.count_rows(&obj("db0", "k"), 0).await.unwrap_err();
         let (io, _) = fake(|c| {
             if c[0] == b"AUTH" {
