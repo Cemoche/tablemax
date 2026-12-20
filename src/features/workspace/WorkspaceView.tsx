@@ -28,6 +28,7 @@ import { KeyTab } from "../keys/KeyTab";
 import { ProcessListDialog } from "../processes/ProcessListDialog";
 import { Sidebar, useSidebarShortcuts } from "../sidebar/Sidebar";
 import { UsersDialog } from "../users/UsersDialog";
+import { BackupDialog } from "../backup/BackupDialog";
 import { focusActiveTab, inUnfocusedPane } from "./focusActiveTab";
 import { KeepViewOnReorder, usePaneSlots } from "./paneSlots";
 import { PaneView } from "./PaneView";
@@ -279,6 +280,23 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
     setUsersOpen(true);
   });
 
+  // The backup window of this workspace (backup plan, Task 11), opened by a request through the
+  // chrome store (the palette's and sidebar's entries come with Task 12). Only on a connected
+  // workspace whose connection can back up (`capabilities.backup`, off everywhere until Task
+  // 12); a request for another workspace does nothing, and the window goes with the connection.
+  const canBackUp = connected && capabilitiesOf(workspace).backup === true;
+  const [backupOpen, setBackupOpen] = useState(false);
+  useEffect(() => {
+    if (!canBackUp) setBackupOpen(false);
+  }, [canBackUp]);
+  const backupRequest = useChrome((s) => s.backupRequest);
+  useOnRequest(backupRequest?.seq ?? 0, () => {
+    if (!canBackUp || backupRequest?.workspaceId !== id) return;
+    const el = document.activeElement;
+    if (!el || el === document.body) focusActiveTab();
+    setBackupOpen(true);
+  });
+
   /** What a pane shows: its active tab's content, or what stands in for it (one Reconnect, in the first pane). */
   const body = (pane: PaneIndex) => {
     const tab = workspace.tabs.find((t) => t.id === paneActiveTabId(workspace, pane)) ?? null;
@@ -367,6 +385,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
           {heard.text}
         </span>
       </div>
+      {backupOpen && canBackUp && <BackupDialog workspace={workspace} onClose={() => setBackupOpen(false)} />}
       {processListOpen && <ProcessListDialog workspace={workspace} onClose={() => setProcessListOpen(false)} />}
     </div>
   );

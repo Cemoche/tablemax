@@ -3,7 +3,11 @@
 Stack: React 19, TypeScript, Zustand 5 (stores in `src/stores/`), Tailwind 4, Glide Data
 Grid (canvas), CodeMirror 6, icons from `lucide-react` (plus our own SVGs). Feature code
 lives in `src/features/<area>/`: `chrome` (toolbar, status pill, window controls, open
-connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open anything),
+connections column, tooltips), `backup` (the Back Up Database window `BackupDialog`, mounted by
+`WorkspaceView` on `useChrome().requestBackup(workspaceId)` when the workspace's connection can
+back up; `backupForm.ts`: the form, what is hidden or off and why, the request;
+`backupPrefs.ts`: the choices remembered per connection, never the tables; the command, the
+tool and the file are the backend's: the page sends no path), `connections`, `editor`, `grid`, `palette` (Open anything),
 `safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
 warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
 calls the `update_*` commands and shows the release notes as plain text, never as markup or a

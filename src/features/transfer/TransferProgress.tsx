@@ -42,6 +42,10 @@ function useNow(on: boolean): number {
 export function TransferProgress({ transfer, onBackground, onClose, compact = false }: Props) {
   const titleId = useId();
   const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
+  const [logOpen, setLogOpen] = useState(false);
+  const logId = useId();
+  // A dump tool reports no row count: a backup shows its size, time and current step.
+  const backup = transfer.kind === "backup";
   const running = transfer.status === "running";
   const now = useNow(running);
   const pct = percentOf(transfer);
@@ -65,7 +69,7 @@ export function TransferProgress({ transfer, onBackground, onClose, compact = fa
 
   const noWrite =
     transfer.status === "failed" || transfer.status === "cancelled"
-      ? transfer.kind === "export"
+      ? transfer.kind !== "import"
         ? t.noFileExport
         : t.nothingImported
       : null;
@@ -92,7 +96,15 @@ export function TransferProgress({ transfer, onBackground, onClose, compact = fa
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={pct ?? undefined}
-          aria-valuetext={pct === null ? rows : t.progressValue(pct, rows)}
+          aria-valuetext={
+            backup
+              ? pct === null
+                ? formatSize(transfer.bytes)
+                : t.progressValue(pct, formatSize(transfer.bytes))
+              : pct === null
+                ? rows
+                : t.progressValue(pct, rows)
+          }
           className="h-1.5 w-full overflow-hidden rounded-full bg-seg-sel"
         >
           <div
@@ -104,11 +116,17 @@ export function TransferProgress({ transfer, onBackground, onClose, compact = fa
       )}
 
       <p className="text-xs text-text-2 tabular-nums">
-        {rows} · {formatSize(transfer.bytes)}
+        {backup ? "" : `${rows} · `}
+        {formatSize(transfer.bytes)}
         {transfer.totalBytes !== null && transfer.totalBytes > 0 && running ? ` / ${formatSize(transfer.totalBytes)}` : ""} ·{" "}
         {elapsed}
       </p>
 
+      {running && backup && transfer.step && (
+        <p className="truncate text-xs text-text-2" {...tipIfCut(transfer.step)}>
+          {transfer.step}
+        </p>
+      )}
       {transfer.status === "finished" && (
         <p className="line-clamp-2 font-mono text-xs break-all" {...tip(transfer.path)}>
           {shortPath(transfer.path)}
@@ -129,6 +147,30 @@ export function TransferProgress({ transfer, onBackground, onClose, compact = fa
           <p className="line-clamp-3 break-words" {...tipIfCut(transfer.error.message)}>
             {transfer.error.message}
           </p>
+        </div>
+      )}
+      {!running && transfer.log.length > 0 && (
+        <div className="flex min-w-0 flex-col items-start gap-1">
+          <button
+            type="button"
+            className={button}
+            aria-expanded={logOpen}
+            aria-controls={logOpen ? logId : undefined}
+            onClick={() => setLogOpen((o) => !o)}
+          >
+            {logOpen ? t.hideLog : t.showLog}
+          </button>
+          {logOpen && (
+            <pre
+              id={logId}
+              role="region"
+              aria-label={t.logLabel}
+              tabIndex={0}
+              className="max-h-48 w-full overflow-auto rounded-sm border border-sep bg-bg p-2 font-mono text-xs whitespace-pre-wrap break-words text-text outline-none focus-visible:focus-ring-inset"
+            >
+              {transfer.log.join("\n")}
+            </pre>
+          )}
         </div>
       )}
       {noWrite && <p className="text-xs text-text-2">{noWrite}</p>}

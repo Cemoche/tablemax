@@ -3247,6 +3247,10 @@ export const strings = {
     close: "Close",
     dismiss: "Dismiss",
     notes: "Notes",
+    /** A backup's tool log (its last stderr lines, password scrubbed), folded at the end. */
+    showLog: "Show log",
+    hideLog: "Hide log",
+    logLabel: "Tool log",
     /** A failed or cancelled export wrote nothing under the chosen name (part files are removed). */
     noFileExport: "No file was written. A file that already had this name is unchanged.",
     /** A failed or cancelled import is one transaction: rolled back. */
@@ -3406,6 +3410,84 @@ export const strings = {
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
     },
+  },
+  /** The backup window (backup plan, Task 11). Names, paths and the tool's text are data: text only. */
+  backup: {
+    title: "Back Up Database",
+    database: "Database",
+    /** SQLite: the file itself, no choice. */
+    file: "File",
+    loadingDatabases: "Loading databases…",
+    tool: "Tool",
+    /** The tool picker's first choice: the backend picks by the server's version. */
+    toolAuto: "Automatic",
+    toolName: { pgDump: "pg_dump", mysqlDump: "mysqldump", mariadbDump: "mariadb-dump" },
+    toolLine: (name: string, version: string, path: string) => `${name} ${version} — ${path}`,
+    toolReason: (server: string) => `Picked for the server's version: ${server}.`,
+    toolChosen: "Chosen by hand.",
+    warnings: "Warnings",
+    missing: (tool: string, min: string, server: string) =>
+      `No usable ${tool} found. The server runs ${server}: install ${tool} ${min} or later, or add the folder that holds it in Settings, Backup Tools.`,
+    installLabel: "How to install the dump tools",
+    install: [
+      { system: "Debian / Ubuntu", how: "sudo apt install postgresql-client, default-mysql-client or mariadb-client" },
+      { system: "Fedora", how: "sudo dnf install postgresql, community-mysql or mariadb" },
+      { system: "macOS (Homebrew)", how: "brew install libpq, mysql-client or mariadb" },
+      { system: "Windows", how: "the official PostgreSQL, MySQL or MariaDB installer" },
+    ],
+    openSettings: "Open Settings…",
+    content: "Content",
+    contents: { full: "Structure and data", schemaOnly: "Structure only", dataOnly: "Data only" },
+    tables: "Tables",
+    tablesAll: "All",
+    tablesSelected: "Selected",
+    tablesList: "Tables to back up",
+    selectAll: "Select All",
+    selectNone: "Select None",
+    loadingTables: "Loading tables…",
+    noTables: "This schema has no table.",
+    noTableChosen: "Choose at least one table.",
+    pgSelectionNote: "With a selection, pg_dump does not add what the tables depend on (functions, types, other schemas).",
+    selectedOtherDatabase: "Only the tables of the database this workspace browses can be listed.",
+    selectedWithCreateDatabase: "Not with Include CREATE DATABASE.",
+    createDatabaseWithTables: "Not with a table selection.",
+    format: "Format",
+    formats: { custom: "Custom (pg_restore)", plain: "Plain SQL", sqliteFile: "SQLite file" },
+    /** MySQL / MariaDB write SQL only. */
+    formatSql: "SQL",
+    gzip: "Compress with gzip",
+    options: "Options",
+    pg: {
+      noOwner: "Skip owner",
+      noPrivileges: "Skip privileges",
+      create: "Include CREATE DATABASE",
+      clean: "Add DROP statements",
+    },
+    mysql: {
+      routines: "Routines and triggers",
+      events: "Events",
+      singleTransaction: "Consistent snapshot",
+      singleTransactionNote: "MyISAM tables are not consistent in it.",
+      createDatabase: "Include CREATE DATABASE",
+      gtid: "GTID information",
+    },
+    command: "Command",
+    commandNote: "What will run; the password file and the output file are placeholders.",
+    previewing: "Checking…",
+    previewFailed: (message: string) => `Cannot back up with these choices: ${message}`,
+    backUp: "Back Up…",
+    backUpHint: "Choose where to save the backup",
+    cancel: "Cancel",
+    starting: "Opening the save dialog…",
+    failed: "The backup could not start",
+    confirmTitle: "Back up a protected database?",
+    confirmMessage: (p: { connection: string; tag: string; database: string; tool: string; command: string }) =>
+      `${p.connection} (${p.tag}), database ${p.database}, with ${p.tool}. A backup reads the whole database and holds a long transaction on the server. ${p.command}`,
+    confirm: "Back Up",
+    /** SQLite's backup is a copy made by TableMax itself, not a dump tool. */
+    sqliteCopy: "a built-in copy (VACUUM INTO)",
+    /** The transfer's title in the window and the transfer center. */
+    transferTitle: (database: string) => `Back up ${database}`,
   },
   /** The command console of a key-value connection (Redis; plan redis-01 Task 11). */
   console: {
