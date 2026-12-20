@@ -126,6 +126,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   users and roles; logins and server roles are not read); every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
+  `graph.rs` (ER diagrams, plan `2026-12-08-tablemax-er-diagrams-01.md`): the `SchemaGraph`
+  contract (`GraphTable`, `GraphColumn`, `GraphLink`, `GraphNote`), `GraphBuilder` (what the
+  three readers of `postgres.rs`, `mysql.rs` and `sqlite.rs` give it: keys that name an unknown
+  column are dropped, `REFERENCES p` takes `p`'s primary key, case folding for MySQL and SQLite)
+  and `GraphLimits` (`DEFAULT`: 2,000 tables, 200,000 columns, 50,000 links, 32 MiB of names,
+  30 s; `Session::schema_graph_limited` is the test hook). A read runs as the batch of a dedicated
+  SQL session (`SessionManager::schema_graph`, cancelled by `sql_cancel`), never on the browse
+  session, with no history and no safe mode. `transfer/image.rs`: the diagram export, the bytes
+  come as the raw body of `diagram_export_save` with the format and a suggested name in headers,
+  `check_image` (PNG signature; SVG scanned against an allow-list), one save dialog per window,
+  the answer is a file name and a size, never a path.
   `clickhouse/` (the server's HTTP interface, no native protocol; plan
   `2026-12-08-tablemax-clickhouse-01.md`): `http.rs` (hyper 1 on a stream the app opens itself,
   through `relay::Route`, TLS with `tls::rustls_client_config`, SSH without a local port; the
