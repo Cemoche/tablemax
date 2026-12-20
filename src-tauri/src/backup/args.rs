@@ -127,7 +127,7 @@ const MYSQL_SSL_MODE_SINCE: Version = v(5, 7, 11);
 /// checks the server certificate (never for `--ssl` alone).
 const MARIADB_TLS_ENFORCED_SINCE: Version = v(10, 2, 0);
 /// The oldest `pg_dump` used: libpq's `gssencmode` appeared in 12.
-const PG_DUMP_MIN_MAJOR: u32 = 12;
+pub const PG_DUMP_MIN_MAJOR: u32 = 12;
 /// libpq's `sslrootcert=system` appeared in 16.
 const PG_SYSTEM_ROOTS_SINCE: u32 = 16;
 

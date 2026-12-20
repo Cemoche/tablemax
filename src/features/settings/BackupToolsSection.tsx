@@ -14,6 +14,9 @@ const smallButton =
   "h-6 shrink-0 rounded-md border border-pill-border bg-btn px-2 text-sm text-text hover:bg-seg-sel aria-disabled:opacity-50 aria-disabled:hover:bg-btn outline-none focus-visible:focus-ring";
 const hint = "text-sm text-text-2";
 
+/** The major of a pg_dump version (`11.22` → 11); NaN reads as "no reason to say". */
+const pgDumpMajor = (version: string) => Number.parseInt(version, 10);
+
 /**
  * Settings → Backup Tools (backup plan, Task 10): the dump tools the backend found (tool,
  * version, family, where it was found, its path), the folders the user added (removed by
@@ -132,6 +135,9 @@ export function BackupToolsSection({ shown, focusHeading = false }: { shown: boo
                 <p className={`${hint} truncate`} {...tipIfCut(t.path)}>
                   {t.path}
                 </p>
+                {t.kind === "pgDump" && pgDumpMajor(t.version) < (state?.pgDumpMinMajor ?? 0) && (
+                  <p className="text-sm text-warning">{B.tooOld(state?.pgDumpMinMajor ?? 0)}</p>
+                )}
               </li>
             ))}
           </ul>

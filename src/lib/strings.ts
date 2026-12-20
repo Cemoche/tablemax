@@ -3509,6 +3509,8 @@ export const strings = {
     flavor: { postgres: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB" },
     /** Where a tool was found. */
     source: { folder: "Added folder", path: "PATH", known: "System" },
+    /** Under a pg_dump older than the minimum: why it is never used. */
+    tooOld: (min: number) => `Not used: pg_dump ${min} or later is needed`,
     emptyTitle: "No dump tool found",
     emptyHint: "Install your database's client tools, then Rescan; or add the folder that holds them.",
     installLabel: dumpToolInstall.label,
