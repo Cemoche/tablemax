@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::jobs::{Job, PartPaths};
+use super::ledger::PART_SUFFIX;
 use crate::driver::Held;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
@@ -34,7 +35,6 @@ pub const CHUNK_QUEUE: usize = 8;
 /// How long [`FileSink::commit`] waits for the writer thread (flush, `sync_all`, move)
 /// before it gives up on a disk that does not answer.
 pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
-const PART_SUFFIX: &str = ".tablemax-part";
 /// Most bytes of the target's name the part file's name keeps: the dot, the tag and the
 /// suffix (24 bytes) come on top, and the whole must fit the 255-byte name limit of common
 /// file systems. A name the user typed in the dialog can be longer than that.
@@ -311,8 +311,13 @@ impl FileSink {
         let parts = job.part_paths();
         // Registered first: an app exit while the file is being created still removes it.
         parts.add(part.clone());
-        let (open, look) = (part.clone(), target.clone());
-        let opened = tokio::task::spawn_blocking(move || create_part(&open, &look, true))
+        let (open, look, ledger) = (part.clone(), target.clone(), parts.clone());
+        let opened = tokio::task::spawn_blocking(move || {
+            let made = create_part(&open, &look, true)?;
+            // Recorded for the next start's sweep, should the app crash (#984).
+            ledger.created(&open, &made.0);
+            Ok(made)
+        })
             .await
             .unwrap_or_else(|e| Err(e.into()));
         let (file, how) = match opened {
@@ -425,7 +430,8 @@ impl FileSink {
 /// How the part becomes the target ([`Finish`]) is decided once, when the first part is
 /// reserved right after the save dialog; a [`PartFile::sibling`] (the gzip) inherits it.
 /// A crash (not a quit: `Transfers::shutdown` removes the parts) leaves the hidden,
-/// owner-only `.<name>.<tag>.tablemax-part` next to the target.
+/// owner-only `.<name>.<tag>.tablemax-part` next to the target, until the next start removes
+/// it from its record in the part ledger (`super::ledger`, #984).
 pub struct PartFile {
     /// Held until the move or the removal (Windows: closed right before them, as it does
     /// not share delete).
@@ -454,7 +460,11 @@ fn reserve_part(target: &Path, how: Option<Finish>, job: &Job) -> AppResult<Part
     };
     let made = how.and_then(|how| {
         private_fs::create_new_private_rw(&path)
-            .map(|file| (file, how))
+            .map(|file| {
+                // Recorded for the next start's sweep, should the app crash (#984).
+                parts.created(&path, &file);
+                (file, how)
+            })
             .map_err(|e| io_err("could not create the file", e))
     });
     match made {
@@ -488,7 +498,7 @@ fn same_file(path: &Path, file: &File) -> AppResult<()> {
 
 /// Volume serial number and file index of an open handle.
 #[cfg(windows)]
-fn file_id(file: &File) -> Option<(u32, u64)> {
+pub(crate) fn file_id(file: &File) -> Option<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
