@@ -355,3 +355,99 @@ async fn execute_batch_on_prod_confirms_clickhouse_writes_only() {
         f.mgr.close_workspace(&ws).await.unwrap();
     }
 }
+
+/// #643: a `SET` in a SQL tab stays in force for the later requests of the tab's server
+/// session (verified here: a later read sees the value), so on a protected connection it
+/// asks for confirmation, and so does every statement of that session after it, in the
+/// same batch and in later ones, until a new SQL tab session. A statement before it in the
+/// batch is not concerned.
+#[tokio::test]
+async fn a_set_in_a_sql_tab_asks_for_every_later_statement() {
+    use std::sync::Mutex;
+    use tablemax_lib::error::ErrorKind;
+    use tablemax_lib::manager::ExecEvent;
+    for url in common::clickhouse_urls() {
+        let f = fixture_tagged(&url, Some("tablemax_test".into()), EnvTag::Prod).await;
+        let ws = f
+            .mgr
+            .open_workspace(&f.id, None, None, None)
+            .await
+            .unwrap()
+            .workspace_id;
+        let sid = f.mgr.open_sql_session(&ws).await.unwrap();
+        let batch = |sid: String, sqls: &[&str], confirmed: bool| {
+            let sqls: Vec<String> = sqls.iter().map(|s| s.to_string()).collect();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = {
+                let events = events.clone();
+                move |e: ExecEvent| {
+                    let s = match &e {
+                        ExecEvent::StatementStarted { index } => format!("started{index}"),
+                        ExecEvent::StatementFinished { index, outcome } => {
+                            let cell = outcome
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.rows.first())
+                                .and_then(|r| r.first())
+                                .map(|c| format!("{c:?}"))
+                                .unwrap_or_default();
+                            format!("finished{index}{cell}")
+                        }
+                        ExecEvent::StatementFailed { index, error, .. } => {
+                            format!("failed{index}:{:?}:{}", error.kind, error.message)
+                        }
+                        ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),
+                    };
+                    events.lock().unwrap().push(s);
+                }
+            };
+            let mgr = &f.mgr;
+            async move {
+                let r = mgr
+                    .execute_batch(&sid, sqls, confirmed, sink)
+                    .await
+                    .map_err(|e| (e.kind, e.message));
+                let got = events.lock().unwrap().clone();
+                (r, got)
+            }
+        };
+        let read =
+            "SELECT toString(toUInt8(getSetting('stream_like_engine_allow_direct_select'))) AS v";
+        let set = "SET stream_like_engine_allow_direct_select = 1";
+        let refused = |indices: &str| Err((ErrorKind::ConfirmationRequired, indices.to_string()));
+        // A read runs at once; a SET and what follows it in the batch are to confirm.
+        let (r, events) = batch(sid.clone(), &[read], false).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(events, ["started0", "finished0Text(\"0\")", "batch:false"]);
+        let (r, events) = batch(sid.clone(), &[read, set, read], false).await;
+        assert_eq!(r, refused("1,2"));
+        assert!(events.is_empty(), "nothing ran: {events:?}");
+        // Nothing ran: the session is as it was, a read still runs at once.
+        let (r, _) = batch(sid.clone(), &[read], false).await;
+        assert_eq!(r, Ok(()));
+        // Confirmed, the SET changes what the next requests of the session read.
+        let (r, events) = batch(sid.clone(), &[set], true).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(events, ["started0", "finished0", "batch:false"]);
+        let (r, events) = batch(sid.clone(), &[read], false).await;
+        assert_eq!(r, refused("0"), "a read after a SET is to confirm");
+        assert!(events.is_empty());
+        let (r, events) = batch(sid.clone(), &["SELECT 1", "SHOW TABLES"], false).await;
+        assert_eq!(r, refused("0,1"));
+        assert!(events.is_empty());
+        let (r, events) = batch(sid.clone(), &[read], true).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            events,
+            ["started0", "finished0Text(\"1\")", "batch:false"],
+            "the session's setting applies to a later read"
+        );
+        // A new SQL tab session starts clean.
+        f.mgr.close_sql_session(&sid).await.unwrap();
+        let fresh = f.mgr.open_sql_session(&ws).await.unwrap();
+        let (r, events) = batch(fresh.clone(), &[read], false).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(events, ["started0", "finished0Text(\"0\")", "batch:false"]);
+        f.mgr.close_workspace(&ws).await.unwrap();
+    }
+}

@@ -46,6 +46,9 @@
 //! [`RequestKind::UserWrite`]; settings by [`settings_for`]. URL settings belong to their
 //! request, not to the session (verified on 25.8: `read_guard_does_not_stick_to_the_session`):
 //! a read's guard never refuses the write that follows it.
+//! A confirmed `SET` does stick to the session, and changes what later statements of it do
+//! (`SET stream_like_engine_allow_direct_select = 1`, `SET dialect = 'prql'`): safe mode
+//! then confirms every later statement of the tab (`safety::changes_session`, #643).
 //!
 //! The answer: in `TabSeparatedWithNamesAndTypes` (the `X-ClickHouse-Format` header, or no
 //! header and that format asked for), a result decoded like the grid's, capped at

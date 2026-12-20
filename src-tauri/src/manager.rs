@@ -699,6 +699,11 @@ struct SqlSession {
     /// started, as they were sent: the only statements the export of a result may run
     /// again ([`SqlClaim::ran`]). Short lock, never held across `.await`.
     ran: Mutex<Vec<String>>,
+    /// A statement that may change what later statements of the session do was sent here
+    /// (`safety::changes_session`: a ClickHouse `SET`…, #643): from then on every
+    /// statement of the session is a write for safe mode (`safety::classify_in_session`),
+    /// until the session is closed. Set before the statement is sent, never cleared.
+    settings_changed: AtomicBool,
     /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
     /// is being closed and every later call on it but a close, a cancel included (there is
     /// nothing left to cancel), is `ConnectionLost`.
@@ -719,6 +724,7 @@ impl SqlSession {
             board: None,
             listed: Mutex::new(processes::Listed::default()),
             ran: Mutex::new(Vec::new()),
+            settings_changed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             closed_by_export: AtomicBool::new(false),
         }
@@ -3847,7 +3853,10 @@ impl SessionManager {
     /// Safe mode: unless `confirmed`, a batch with statements to confirm under the
     /// workspace's effective mode is refused with `ConfirmationRequired` (message: their
     /// indices, `"1"` or `"0,2"`) before anything runs: no statement, no event, and the
-    /// session stays idle.
+    /// session stays idle. Statements are classified in the session
+    /// (`safety::classify_batch`): on ClickHouse, once a statement that may change the
+    /// server session's settings ran or comes earlier in the batch (a `SET`…), every later
+    /// one is a write (#643).
     pub async fn execute_batch(
         &self,
         session_id: &str,
@@ -3859,10 +3868,8 @@ impl SessionManager {
         if !confirmed {
             let mode = self.workspace_safe_mode(&entry.workspace_id).await?;
             let dialect = entry.session.dialect();
-            let classes: Vec<_> = statements
-                .iter()
-                .map(|sql| safety::classify(dialect, sql))
-                .collect();
+            let changed = entry.settings_changed.load(SeqCst);
+            let classes = safety::classify_batch(dialect, changed, &statements);
             let pending = safety::needs_confirmation(mode, &classes);
             if !pending.is_empty() {
                 let indices: Vec<String> = pending.iter().map(usize::to_string).collect();
@@ -3895,10 +3902,17 @@ impl SessionManager {
             // Only a read followed by nothing but reads stays exportable: a statement that is
             // not a read (a write, `SET search_path`, `USE`…) may change what the earlier
             // ones would read if they ran again.
-            if safety::classify(entry.session.dialect(), sql) == safety::StatementClass::Read {
+            let dialect = entry.session.dialect();
+            let changed = entry.settings_changed.load(SeqCst);
+            if safety::classify_in_session(dialect, changed, sql) == safety::StatementClass::Read
+            {
                 entry.ran().push(sql.clone());
             } else {
                 entry.ran().clear();
+            }
+            // Before it is sent: a statement that fails may still have changed the session.
+            if safety::changes_session(dialect, sql) {
+                entry.settings_changed.store(true, SeqCst);
             }
             sink(ExecEvent::StatementStarted { index });
             let result = entry.session.execute_with_received(sql).await;
