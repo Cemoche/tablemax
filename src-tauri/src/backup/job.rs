@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex};
 use super::args::{self, ArgsInput, Endpoint, OUTPUT_FILE_PLACEHOLDER, PASSWORD_FILE_PLACEHOLDER, PinnedTls};
 use super::child::{self, ChildSpec, Running, Scrubber, SecretFile, SecretFormat};
 use super::tools::{self, Choice, TOOL_NOT_USABLE};
-use super::{BackupRequest, BackupState, MissingTool, Platform, ToolKind};
+use super::preview::{self, Runnable};
+use super::{BackupRequest, BackupState, DumpTool, MissingTool, Platform, ToolKind};
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -152,13 +153,13 @@ pub async fn start(
     };
     let endpoint = endpoint(&reached)?;
     let found = backup.tools_or_scan().await?;
-    let (tool, warnings) = match tools::choose(&server, &found, req.tool_id.as_deref())? {
+    let picked = match tools::choose(&server, &found, req.tool_id.as_deref())? {
         Choice::Missing(m) => return Err(missing_error(&m)),
-        Choice::Picked { tool, warnings, .. } => (tool, warnings),
+        picked => picked,
     };
-    let tool_version = tools::tool_version(&tool).ok_or_else(|| invalid(TOOL_NOT_USABLE))?;
     let database = reached.config.database.clone().unwrap_or_default();
-    let input = |secret_file: &'_ Path, output: &'_ Path| -> AppResult<Vec<OsString>> {
+    let args_for = |tool: &DumpTool, secret_file: &Path, output: &Path| -> AppResult<Vec<OsString>> {
+        let tool_version = tools::tool_version(tool).ok_or_else(|| invalid(TOOL_NOT_USABLE))?;
         build_args(&ArgsInput {
             tool: tool.kind,
             tool_flavor: tool.flavor,
@@ -173,8 +174,17 @@ pub async fn start(
             output,
         })
     };
-    // Every refusal of the arguments (TLS, options) before the keyring is read.
-    input(Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER))?;
+    // Exactly the tool the preview showed (`preview::runnable`: a picked tool the
+    // connection's settings refuse falls back to one of its family, with a warning), and
+    // every refusal of the arguments (TLS, options) before the keyring is read.
+    let Runnable { tool, warnings, .. } = preview::runnable(
+        &server,
+        &found,
+        picked,
+        req.tool_id.is_some(),
+        |t: &DumpTool| args_for(t, Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER)),
+    )?;
+    let input = |secret_file: &Path, output: &Path| args_for(&tool, secret_file, output);
 
     // The keyring is read here, right before the run; the string is wiped once written.
     let password = mgr.backup_password(workspace_id).await?.map(Zeroizing::new);
@@ -1013,6 +1023,32 @@ exit 9
         assert!(error.message.contains("was created meanwhile"), "{}", error.message);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs\n");
         assert_eq!(files(target.parent().unwrap()), ["shop.sql.gz"]);
+    }
+
+    /// The job runs the tool the preview showed: when the tool `choose` picks is refused by
+    /// the arguments (a mysqldump before 5.7.11 cannot set its TLS mode), the preview falls
+    /// back to the next tool of the family, and so does the job, instead of failing
+    /// `Invalid` after the save dialog.
+    #[tokio::test]
+    async fn job_runs_the_tool_the_preview_showed() {
+        let fx = fixture();
+        let old = tool(&fx, "my57", "mysqldump", "mysqldump  Ver 5.7.5 Distrib 5.7.5, for Linux (x86_64)").await;
+        mode(&old, "ok");
+        insert(&fx, "w", my_cfg(), "5.7.30-log", TlsState::Off);
+        let req = request(BackupFormat::Plain);
+        let shown = crate::backup::preview::preview(&fx.mgr, &fx.state, "w", &req).await.unwrap();
+        let shown_tool = shown.tool.clone().unwrap();
+        assert_eq!(shown_tool.version, "8.0.36", "{shown:?}");
+        let target = out_dir(&fx).join("shop.sql");
+        let (_, mut events) = go(&fx, "w", req, &target).await;
+        let TransferEvent::Finished { notes, .. } = events.last().await else {
+            panic!("{:?}", events.seen);
+        };
+        // The fixture's 8.0.36 script prints its version line: that is what ran.
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("Ver 8.0.36"), "{written}");
+        assert!(notes.iter().any(|n| n.contains("is used instead")), "{notes:?}");
+        assert_eq!(notes, shown.warnings);
     }
 
     /// App exit (`Transfers::shutdown`, no runtime needed) kills a running tool at once and
