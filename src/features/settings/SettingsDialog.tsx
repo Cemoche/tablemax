@@ -40,6 +40,7 @@ import {
 import { formatShortcut, isMac } from "../../lib/platform";
 import { installLayoutTracker, keyPressOf } from "../../lib/shortcuts";
 import { useSyncRef } from "../../lib/useSyncRef";
+import { BackupToolsSection } from "./BackupToolsSection";
 
 const S = strings.settings;
 const focusRing = "outline-none focus-visible:focus-ring";
@@ -57,7 +58,7 @@ const THEMES: { value: ThemeSetting; label: string }[] = [
 ];
 
 type SectionId = keyof typeof S.sections;
-const SECTIONS: SectionId[] = ["general", "table", "editor", "fonts", "keymap"];
+const SECTIONS: SectionId[] = ["general", "table", "editor", "fonts", "backupTools", "keymap"];
 
 /** The Keymap groups, in this order: where a shortcut acts. */
 const SCOPES: ShortcutScope[] = ["global", "tableTab", "filterBar", "queryTab", "editor", "connectionList"];
@@ -677,7 +678,7 @@ function UpdatesGroup() {
   );
 }
 
-function SectionContent({ section, version }: { section: SectionId; version: string | null }) {
+function SectionContent({ section, version, shown }: { section: SectionId; version: string | null; shown: boolean }) {
   const settings = useSettings((s) => s.settings);
   const update = useSettings((s) => s.update);
   switch (section) {
@@ -739,6 +740,8 @@ function SectionContent({ section, version }: { section: SectionId; version: str
       );
     case "fonts":
       return <FontsSection />;
+    case "backupTools":
+      return <BackupToolsSection shown={shown} />;
     case "keymap":
       return <KeymapSection />;
   }
@@ -851,7 +854,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
               hidden={section !== s}
               className="flex min-h-0 min-w-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-5"
             >
-              <SectionContent section={s} version={version} />
+              <SectionContent section={s} version={version} shown={section === s} />
             </div>
           ))}
         </div>
