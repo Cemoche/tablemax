@@ -11,9 +11,9 @@
 //!
 //! # Requests
 //!
-//! Every request is independent (HTTP): no server session here (the SQL tab's comes with
-//! Task 9), the configured database named in each, `FORMAT TabSeparatedWithNamesAndTypes`
-//! written after TableMax's own SQL ([`with_format`]). A result is capped at
+//! TableMax's own requests are independent (HTTP): no server session, the configured
+//! database named in each, `FORMAT TabSeparatedWithNamesAndTypes` written after the SQL
+//! ([`with_format`]). A result is capped at
 //! `MAX_RESULT_ROWS` rows (then the response is dropped and the set marked truncated); a
 //! body cut or ending in the server's exception is an error, never a partial result.
 //!
@@ -33,24 +33,57 @@
 //! (at level 0 or 2 the server stops a read when its client goes away, through
 //! `readonly=2` and `cancel_http_readonly_queries_on_client_close=1`).
 //!
-//! # What is not here yet
+//! # The SQL tab (`execute`, Task 9; spec §6.4, §6.7)
 //!
-//! `execute` (Task 9) is `Invalid`; grid edits (`apply`) always are: ClickHouse is read
-//! only in the grid. `table_info` / `table_ddl` / `table_identity` (Task 8) read the
-//! `system.*` tables and `SHOW CREATE` (`meta.rs`).
+//! A statement of the SQL tab runs in the tab's server session (`session_id =
+//! tablemax-<uuid>`, born with the first statement that reaches the server; `session_timeout
+//! = 3600` on every request, dropped for good when the server refuses that length, code
+//! 374; `session_check = 1` once born, so an expired session is `ConnectionLost`, code 372,
+//! and the session is lost). The connection's database is named until the session is born
+//! only: after that the session's own (`USE`) holds. A statement the safe-mode classifier
+//! (`safety::classify`) calls a read is sent as [`RequestKind::UserRead`] (with
+//! `readonly=2`, retried on a new connection when a reused one failed first), any other as
+//! [`RequestKind::UserWrite`]; settings by [`settings_for`]. URL settings belong to their
+//! request, not to the session (verified on 25.8: `read_guard_does_not_stick_to_the_session`):
+//! a read's guard never refuses the write that follows it.
+//!
+//! The answer: in `TabSeparatedWithNamesAndTypes` (the `X-ClickHouse-Format` header, or no
+//! header and that format asked for), a result decoded like the grid's, capped at
+//! `MAX_RESULT_ROWS` rows (then the response is dropped: the server stops a guarded read at
+//! once, anything else at its next write; the set is `truncated`); in any other format (the
+//! statement's own `FORMAT`, or the server's default for a `readonly = 1` user's write or a
+//! statement ending with a comma, which `safety::clickhouse_output` leaves alone), a result
+//! of one `String` column `result`, a row per line of text, same caps; an empty body, no
+//! result. `rows_affected`: the `written_rows` of a write's `X-ClickHouse-Summary`, when not
+//! 0. A `readonly = 1` user sends no setting: a read gets `FORMAT
+//! TabSeparatedWithNamesAndTypes` written where `clickhouse_output` says.
+//!
+//! The server runs one query at a time per session: while a cancelled or abandoned query
+//! still stops there, a statement gets "session is locked" (373), and is sent again every
+//! [`LOCKED_RETRY`] for up to `manager::CANCEL_TIMEOUT`, then fails as "the previous query
+//! is still stopping". Cancel (the session's canceller) covers the statement and that wait.
+//! The query of a `readonly = 1` user without the right to read `system.processes` is not
+//! stopped by a cancel (see above): the tab waits for it the same way.
+//!
+//! Grid edits (`apply`) are always `Invalid`: ClickHouse is read only in the grid.
+//! `table_info` / `table_ddl` / `table_identity` (Task 8) read the `system.*` tables and
+//! `SHOW CREATE` (`meta.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 
 use super::http::{
-    AbortHandle, AbortSignal, ChRequest, Chunk, HttpClient, HttpTarget, abort_pair,
+    AbortHandle, AbortSignal, ChRequest, ChResponse, Chunk, HttpClient, HttpTarget,
+    ServerSession, abort_pair,
 };
 use super::meta;
-use super::tsv::{BodyEnd, Fidelity, TsvDecoder};
+use super::tsv::{self, BodyEnd, Fidelity, TsvDecoder};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::cancel::StatementCancel;
 use crate::driver::meta::{TableInfo, object_not_found};
@@ -58,18 +91,37 @@ use crate::driver::query::{FilterCombine, SqlParam, Statement, build_filtered_co
 use crate::driver::tls::{self, TlsState};
 use crate::driver::dml::ApplyOutcome;
 use crate::driver::{
-    Canceller, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
+    Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{CONNECT_TIMEOUT, Route};
-use crate::value::{CellValue, MAX_RESULT_ROWS, filtered_count_cap};
+use crate::safety::{self, OutputClause, StatementClass, clickhouse_output};
+use crate::value::{CellValue, MAX_RESULT_ROWS, TEXT_PREVIEW_CHARS, filtered_count_cap};
 
 /// The format of every result (spec §6.2).
 pub const FORMAT: &str = "TabSeparatedWithNamesAndTypes";
 
 /// ClickHouse's `ACCESS_DENIED` (the user lacks a grant).
 const ACCESS_DENIED: u16 = 497;
+
+/// ClickHouse's `SESSION_NOT_FOUND` (the tab's server session expired).
+const SESSION_NOT_FOUND: u16 = 372;
+/// ClickHouse's `SESSION_IS_LOCKED` (a query still runs in the session).
+const SESSION_IS_LOCKED: u16 = 373;
+/// ClickHouse's `INVALID_SESSION_TIMEOUT` (over the server's `max_session_timeout`).
+const INVALID_SESSION_TIMEOUT: u16 = 374;
+
+/// The server session's lifetime asked for (seconds of inactivity): an hour, the server's
+/// default `max_session_timeout`.
+pub const SESSION_TIMEOUT_SECS: u32 = 3600;
+/// How often a statement refused with "session is locked" is sent again.
+pub const LOCKED_RETRY: Duration = Duration::from_millis(100);
+/// The message of a statement that waited [`crate::manager::CANCEL_TIMEOUT`] for the
+/// session's previous query to stop.
+pub const STILL_STOPPING: &str = "the previous query is still stopping; try again in a moment";
+/// The column of a result in a format other than `TabSeparatedWithNamesAndTypes`.
+pub const TEXT_RESULT_COLUMN: &str = "result";
 
 /// How long `close()` waits for the `KILL QUERY` of what was running.
 pub const CLOSE_KILL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -175,11 +227,193 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn not_yet(what: &str) -> AppError {
-    AppError::new(
-        ErrorKind::Invalid,
-        format!("{what} is not supported by this connection yet"),
-    )
+/// The SQL tab's server session (see the module docs).
+#[derive(Debug)]
+struct TabSession {
+    id: String,
+    /// `session_timeout` sent with each request; `None` once the server refused it.
+    timeout_secs: Option<u32>,
+    /// A request reached the server with this id: the session exists there.
+    born: bool,
+}
+
+impl TabSession {
+    fn new() -> TabSession {
+        TabSession {
+            id: new_query_id(),
+            timeout_secs: Some(SESSION_TIMEOUT_SECS),
+            born: false,
+        }
+    }
+
+    fn server_session(&self) -> ServerSession {
+        ServerSession {
+            id: self.id.clone(),
+            timeout_secs: self.timeout_secs,
+            check: self.born,
+        }
+    }
+}
+
+/// Whether a failed request reached the server's query handling with its session (which
+/// then exists there): the server answered with an exception code, other than the ones it
+/// gives before or instead of a session (authentication, the session's own errors).
+fn session_reached(e: &AppError) -> bool {
+    match e.code {
+        Some(192 | 193 | 194 | 516) => false,
+        Some(SESSION_NOT_FOUND | SESSION_IS_LOCKED | INVALID_SESSION_TIMEOUT) => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// `sql` as a statement of the SQL tab is sent for a user of `server_readonly`: a read of
+/// a `readonly = 1` user (who may send no `default_format`) gets `FORMAT
+/// TabSeparatedWithNamesAndTypes` where [`clickhouse_output`] puts it; anything else is
+/// sent as typed. The flag: whether that format was asked for (by the clause, or by
+/// `default_format` for a statement without its own `FORMAT`).
+pub(crate) fn user_statement(sql: &str, kind: RequestKind, server_readonly: u8) -> (String, bool) {
+    let sends_default = settings_for(kind, server_readonly)
+        .iter()
+        .any(|(k, _)| *k == "default_format");
+    let output = clickhouse_output(sql);
+    match output {
+        OutputClause::Append { at } if kind == RequestKind::UserRead && !sends_default => (
+            format!("{}\nFORMAT {FORMAT}{}", &sql[..at], &sql[at..]),
+            true,
+        ),
+        OutputClause::Append { .. } => (sql.to_string(), sends_default),
+        OutputClause::Own => (sql.to_string(), false),
+    }
+}
+
+/// A result in a format other than `TabSeparatedWithNamesAndTypes`, one row per line of
+/// text (a `\r` before the `\n` dropped; a last line without `\n` counts). Each line keeps
+/// its preview (`tsv::PREVIEW_FIELD_BYTES`, then [`TEXT_PREVIEW_CHARS`] characters), its
+/// length counted; rows stop at `MAX_RESULT_ROWS` or `tsv::MAX_RESULT_BYTES` kept
+/// ([`Self::is_full`]); the last `tsv::EXCEPTION_TAIL_BYTES` of the body are kept to find
+/// the server's exception when the body is cut.
+#[derive(Debug, Default)]
+pub(crate) struct TextLines {
+    line: Vec<u8>,
+    /// Characters of the current line (bytes that start one), kept or not.
+    line_chars: u64,
+    /// Bytes of the current line, kept or not.
+    line_bytes: u64,
+    /// The current line has bytes (an empty last line is no row).
+    started: bool,
+    rows: Vec<Vec<CellValue>>,
+    kept: usize,
+    full: bool,
+    tail: Vec<u8>,
+}
+
+impl TextLines {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.keep_tail(chunk);
+        for &b in chunk {
+            if self.full {
+                return;
+            }
+            if b == b'\n' {
+                self.end_line();
+                continue;
+            }
+            self.started = true;
+            self.line_bytes += 1;
+            if b & 0xC0 != 0x80 {
+                self.line_chars += 1;
+            }
+            if self.line.len() < tsv::PREVIEW_FIELD_BYTES {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn keep_tail(&mut self, chunk: &[u8]) {
+        let max = tsv::EXCEPTION_TAIL_BYTES;
+        if chunk.len() >= max {
+            self.tail.clear();
+            self.tail.extend_from_slice(&chunk[chunk.len() - max..]);
+            return;
+        }
+        let over = (self.tail.len() + chunk.len()).saturating_sub(max);
+        self.tail.drain(..over);
+        self.tail.extend_from_slice(chunk);
+    }
+
+    fn end_line(&mut self) {
+        if self.rows.len() >= MAX_RESULT_ROWS || self.kept >= tsv::MAX_RESULT_BYTES {
+            // One line more than the caps: the result is cut here.
+            self.full = true;
+            return;
+        }
+        let mut chars = self.line_chars;
+        if self.line_bytes == self.line.len() as u64 && self.line.last() == Some(&b'\r') {
+            self.line.pop();
+            chars -= 1;
+        }
+        let text = String::from_utf8_lossy(&self.line).into_owned();
+        let cell = match text.char_indices().nth(TEXT_PREVIEW_CHARS) {
+            None if chars as usize <= TEXT_PREVIEW_CHARS => CellValue::Text(text),
+            None => CellValue::LongText {
+                preview: text,
+                len: chars,
+            },
+            Some((cut, _)) => CellValue::LongText {
+                preview: text[..cut].to_string(),
+                len: chars,
+            },
+        };
+        self.kept += self.line.len() + tsv::CELL_BYTES;
+        self.rows.push(vec![cell]);
+        self.line.clear();
+        self.line_chars = 0;
+        self.line_bytes = 0;
+        self.started = false;
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// The rows, or the error of a body that did not end well: the server's exception
+    /// (after its `__exception__` line, or in the block of `tag`), else the cut.
+    pub(crate) fn finish(
+        mut self,
+        end: BodyEnd,
+        tag: Option<&str>,
+    ) -> AppResult<ResultSet> {
+        match end {
+            BodyEnd::Broken => {
+                return Err(tsv::find_exception(&self.tail, tag).unwrap_or_else(|| {
+                    AppError::new(
+                        ErrorKind::ConnectionLost,
+                        "the connection was cut before the end of the result",
+                    )
+                }));
+            }
+            BodyEnd::Complete => {
+                if tag.is_some()
+                    && let Some(e) = tsv::find_exception(&self.tail, tag)
+                {
+                    return Err(e);
+                }
+                if self.started {
+                    self.end_line();
+                }
+            }
+            BodyEnd::Abandoned => {}
+        }
+        Ok(ResultSet {
+            columns: vec![ColumnMeta {
+                name: TEXT_RESULT_COLUMN.into(),
+                type_name: "String".into(),
+            }],
+            truncated: end == BodyEnd::Abandoned || self.full,
+            rows: self.rows,
+        })
+    }
 }
 
 /// The requests running now, by registration number.
@@ -293,6 +527,8 @@ pub struct ClickHouseSession {
     old_style_exceptions: bool,
     running: Arc<Running>,
     lost: AtomicBool,
+    /// The SQL tab's server session (used by `execute` only).
+    tab: Mutex<TabSession>,
 }
 
 impl std::fmt::Debug for ClickHouseSession {
@@ -340,6 +576,7 @@ impl ClickHouseSession {
             old_style_exceptions: true,
             running: Arc::default(),
             lost: AtomicBool::new(false),
+            tab: Mutex::new(TabSession::new()),
         };
         let probe = tokio::time::timeout(CONNECT_TIMEOUT, session.probe())
             .await
@@ -467,13 +704,30 @@ impl ClickHouseSession {
         fidelity: Fidelity,
         signal: &AbortSignal,
     ) -> AppResult<ResultSet> {
-        let mut resp = self.client.send(req, signal).await?;
+        let resp = self.client.send(req, signal).await?;
+        self.decode(resp, None, fidelity, signal).await
+    }
+
+    /// Decodes a `TabSeparatedWithNamesAndTypes` body (`first`: a chunk already read from
+    /// it), capped at `MAX_RESULT_ROWS` rows: past them the response is dropped.
+    async fn decode(
+        &self,
+        mut resp: ChResponse,
+        first: Option<Bytes>,
+        fidelity: Fidelity,
+        signal: &AbortSignal,
+    ) -> AppResult<ResultSet> {
         let tag = resp.exception_tag.clone();
         let mut dec = TsvDecoder::new(fidelity, Some(MAX_RESULT_ROWS));
         dec.set_old_style_exceptions(self.old_style_exceptions);
         let mut rows = Vec::new();
+        let mut pending = first;
         let end = loop {
-            match resp.next_chunk(signal).await? {
+            let chunk = match pending.take() {
+                Some(bytes) => Chunk::Data(bytes),
+                None => resp.next_chunk(signal).await?,
+            };
+            match chunk {
                 Chunk::Data(bytes) => {
                     dec.push(&bytes)
                         .map_err(|e| self.client.redact_password(e))?;
@@ -500,6 +754,170 @@ impl ClickHouseSession {
             rows,
             truncated: end == BodyEnd::Abandoned,
         })
+    }
+
+    /// A body in another format, as lines of text ([`TextLines`]).
+    async fn decode_text(
+        &self,
+        mut resp: ChResponse,
+        first: Bytes,
+        signal: &AbortSignal,
+    ) -> AppResult<ResultSet> {
+        let tag = resp.exception_tag.clone();
+        let mut lines = TextLines::default();
+        lines.push(&first);
+        let end = if lines.is_full() {
+            BodyEnd::Abandoned
+        } else {
+            loop {
+                match resp.next_chunk(signal).await? {
+                    Chunk::Data(bytes) => {
+                        lines.push(&bytes);
+                        if lines.is_full() {
+                            break BodyEnd::Abandoned;
+                        }
+                    }
+                    Chunk::End => break BodyEnd::Complete,
+                    Chunk::Broken => break BodyEnd::Broken,
+                }
+            }
+        };
+        drop(resp);
+        lines
+            .finish(end, tag.as_deref())
+            .map_err(|e| self.client.redact_password(e))
+    }
+
+    /// One statement of the SQL tab, sent as `kind` (see the module docs): `execute`
+    /// classifies it first; the tests of the read guard call it directly
+    /// ([`Self::execute_as_kind`]).
+    pub(crate) async fn execute_as(
+        &self,
+        sql: &str,
+        kind: RequestKind,
+    ) -> AppResult<StatementOutcome> {
+        self.live()?;
+        let started = Instant::now();
+        let (text, asked_tsv) = user_statement(sql, kind, self.server_readonly);
+        let settings = settings_for(kind, self.server_readonly);
+        let (handle, signal) = abort_pair();
+        let deadline = started + crate::manager::CANCEL_TIMEOUT;
+        let mut timeout_refused = false;
+        loop {
+            let (session, database) = {
+                let tab = lock(&self.tab);
+                let database = if tab.born { None } else { self.database.clone() };
+                (tab.server_session(), database)
+            };
+            let req = ChRequest {
+                sql: text.clone(),
+                params: Vec::new(),
+                settings: settings.clone(),
+                query_id: new_query_id(),
+                database,
+                session: Some(session),
+                retry_safe: kind == RequestKind::UserRead,
+            };
+            // Registered until the next attempt: a cancel also ends the wait between two.
+            let _registered = self.running.register(req.query_id.clone(), handle.clone());
+            let err = match self.client.send(&req, &signal).await {
+                Ok(resp) => {
+                    lock(&self.tab).born = true;
+                    let out = self.answer(resp, asked_tsv, kind, &signal).await;
+                    return out.map(|(result, rows_affected)| StatementOutcome {
+                        result,
+                        rows_affected,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        ..Default::default()
+                    });
+                }
+                Err(e) => e,
+            };
+            if session_reached(&err) {
+                lock(&self.tab).born = true;
+            }
+            match err.code {
+                Some(INVALID_SESSION_TIMEOUT) if !timeout_refused => {
+                    // Once, and for good: the server's own default lifetime.
+                    timeout_refused = true;
+                    lock(&self.tab).timeout_secs = None;
+                }
+                Some(SESSION_IS_LOCKED) => {
+                    if Instant::now() + LOCKED_RETRY > deadline {
+                        return Err(AppError::new(ErrorKind::Query, STILL_STOPPING));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(LOCKED_RETRY) => {}
+                        _ = signal.aborted() => {
+                            return Err(AppError::new(ErrorKind::Cancelled, "the query was cancelled"));
+                        }
+                    }
+                }
+                Some(SESSION_NOT_FOUND) => {
+                    self.lost.store(true, Ordering::SeqCst);
+                    return Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        "the server ended the SQL tab's session (it was idle too long)",
+                    ));
+                }
+                _ => return Err(err),
+            }
+        }
+    }
+
+    /// The result and the rows written of a statement's answer (see the module docs).
+    async fn answer(
+        &self,
+        mut resp: ChResponse,
+        asked_tsv: bool,
+        kind: RequestKind,
+        signal: &AbortSignal,
+    ) -> AppResult<(Option<ResultSet>, Option<u64>)> {
+        let rows_affected = match kind {
+            RequestKind::UserWrite => resp.summary.map(|s| s.written_rows).filter(|&n| n > 0),
+            _ => None,
+        };
+        let tsv = match resp.format.as_deref() {
+            Some(f) => f == FORMAT,
+            None => asked_tsv,
+        };
+        // The first bytes tell an empty body (no result) from one.
+        let first = loop {
+            match resp.next_chunk(signal).await? {
+                Chunk::Data(bytes) if bytes.is_empty() => continue,
+                Chunk::Data(bytes) => break bytes,
+                Chunk::End => return Ok((None, rows_affected)),
+                Chunk::Broken => {
+                    return Err(TextLines::default()
+                        .finish(BodyEnd::Broken, resp.exception_tag.as_deref())
+                        .unwrap_err());
+                }
+            }
+        };
+        let result = if tsv {
+            self.decode(resp, Some(first), Fidelity::Preview, signal).await?
+        } else {
+            self.decode_text(resp, first, signal).await?
+        };
+        Ok((Some(result), rows_affected))
+    }
+
+    /// Tests only (never in a release build): one statement of the SQL tab sent as `kind`,
+    /// whatever the classifier says (the read guard's tests send a write as a read).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn execute_as_kind(
+        &self,
+        sql: &str,
+        kind: RequestKind,
+    ) -> AppResult<StatementOutcome> {
+        self.execute_as(sql, kind).await
+    }
+
+    /// Tests only: the `session_timeout` of the SQL tab's server session (an expired
+    /// session in a test that waits seconds, not an hour).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_tab_session_timeout(&self, secs: u32) {
+        lock(&self.tab).timeout_secs = Some(secs);
     }
 
     fn schema_or_current<'a>(&'a self, schema: Option<&'a str>) -> &'a str {
@@ -745,8 +1163,13 @@ impl Session for ClickHouseSession {
             .ok_or_else(|| AppError::new(ErrorKind::Query, "the server returned no DDL"))
     }
 
-    async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
-        Err(not_yet("the SQL editor"))
+    /// One statement of the SQL tab in its server session (see the module docs).
+    async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
+        let kind = match safety::classify(Dialect::ClickHouse, sql) {
+            StatementClass::Read => RequestKind::UserRead,
+            StatementClass::Write => RequestKind::UserWrite,
+        };
+        self.execute_as(sql, kind).await
     }
 
     /// ClickHouse has no routines (its functions are not listed in stage 1).
@@ -856,5 +1279,138 @@ mod tests {
         assert_eq!(left, ["b"]);
         drop(b);
         assert!(running.all().is_empty());
+    }
+
+    #[test]
+    fn user_statement_appends_the_format_for_level_one_reads_only() {
+        use RequestKind::*;
+        let tsv = "\nFORMAT TabSeparatedWithNamesAndTypes";
+        // A level 1 user's read: the clause, before the `;` and a trailing comment.
+        assert_eq!(
+            user_statement("SELECT 1; -- c", UserRead, 1),
+            (format!("SELECT 1{tsv}; -- c"), true)
+        );
+        // Its own FORMAT, a trailing comma, a write: as typed, nothing asked.
+        for (sql, kind) in [
+            ("SELECT 1 FORMAT JSONEachRow", UserRead),
+            ("SELECT 1,", UserRead),
+            ("INSERT INTO t SELECT 1", UserWrite),
+            ("SHOW TABLES", UserWrite),
+        ] {
+            assert_eq!(user_statement(sql, kind, 1), (sql.to_string(), false), "{sql}");
+        }
+        // Levels 0 and 2 send `default_format`: never a clause, the format asked for when
+        // the statement has none of its own.
+        for level in [0, 2] {
+            for kind in [UserRead, UserWrite] {
+                assert_eq!(user_statement("SELECT 1", kind, level), ("SELECT 1".into(), true));
+                assert_eq!(
+                    user_statement("SELECT 1 FORMAT CSV", kind, level),
+                    ("SELECT 1 FORMAT CSV".into(), false)
+                );
+                assert_eq!(user_statement("SELECT 1,", kind, level), ("SELECT 1,".into(), false));
+            }
+        }
+    }
+
+    fn text_rows(set: &ResultSet) -> Vec<CellValue> {
+        set.rows.iter().map(|r| r[0].clone()).collect()
+    }
+
+    #[test]
+    fn text_lines_one_row_per_line_whatever_the_chunks() {
+        let body = b"{\"n\":0}\r\n{\"n\":1}\n\nlast";
+        for cut in 0..body.len() {
+            let mut lines = TextLines::default();
+            lines.push(&body[..cut]);
+            lines.push(&body[cut..]);
+            let set = lines.finish(BodyEnd::Complete, None).unwrap();
+            assert_eq!(set.columns.len(), 1);
+            assert_eq!(set.columns[0].name, TEXT_RESULT_COLUMN);
+            assert_eq!(set.columns[0].type_name, "String");
+            assert_eq!(
+                text_rows(&set),
+                vec![
+                    CellValue::Text("{\"n\":0}".into()),
+                    CellValue::Text("{\"n\":1}".into()),
+                    CellValue::Text(String::new()),
+                    CellValue::Text("last".into()),
+                ],
+                "cut at {cut}"
+            );
+            assert!(!set.truncated);
+        }
+    }
+
+    #[test]
+    fn text_lines_keep_a_preview_of_a_long_line_and_stop_at_the_cap() {
+        let mut lines = TextLines::default();
+        let long = "é".repeat(TEXT_PREVIEW_CHARS * 3);
+        lines.push(long.as_bytes());
+        lines.push(b"\n");
+        let set = lines.finish(BodyEnd::Complete, None).unwrap();
+        match &set.rows[0][0] {
+            CellValue::LongText { preview, len } => {
+                assert_eq!(preview.chars().count(), TEXT_PREVIEW_CHARS);
+                assert_eq!(*len, (TEXT_PREVIEW_CHARS * 3) as u64);
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut lines = TextLines::default();
+        let mut n = 0;
+        while !lines.is_full() {
+            lines.push(format!("{n}\n").as_bytes());
+            n += 1;
+        }
+        assert_eq!(n, MAX_RESULT_ROWS + 1);
+        let set = lines.finish(BodyEnd::Abandoned, None).unwrap();
+        assert_eq!(set.rows.len(), MAX_RESULT_ROWS);
+        assert!(set.truncated);
+        // Exactly the cap, then the end: not truncated.
+        let mut lines = TextLines::default();
+        for n in 0..MAX_RESULT_ROWS {
+            lines.push(format!("{n}\n").as_bytes());
+        }
+        assert!(!lines.is_full());
+        let set = lines.finish(BodyEnd::Complete, None).unwrap();
+        assert_eq!(set.rows.len(), MAX_RESULT_ROWS);
+        assert!(!set.truncated);
+    }
+
+    #[test]
+    fn text_lines_cut_body_is_the_servers_exception_never_rows() {
+        let mut lines = TextLines::default();
+        lines.push(b"a\nb\n__exception__\r\nCode: 395. DB::Exception: boom: while executing. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 25.8.1.1)\n");
+        let e = lines.finish(BodyEnd::Broken, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.contains("boom"), "{}", e.message);
+        let mut lines = TextLines::default();
+        lines.push(b"a\nb");
+        let e = lines.finish(BodyEnd::Broken, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost);
+    }
+
+    #[test]
+    fn session_reached_by_code() {
+        let with = |code: Option<u16>| {
+            let mut e = AppError::new(ErrorKind::Query, "x");
+            e.code = code;
+            session_reached(&e)
+        };
+        assert!(with(Some(62)));
+        assert!(with(Some(497)));
+        for code in [None, Some(192), Some(516), Some(372), Some(373), Some(374)] {
+            assert!(!with(code), "{code:?}");
+        }
+        let tab = TabSession::new();
+        assert!(killable(&tab.id));
+        assert_eq!(
+            tab.server_session(),
+            ServerSession {
+                id: tab.id.clone(),
+                timeout_secs: Some(SESSION_TIMEOUT_SECS),
+                check: false,
+            }
+        );
     }
 }

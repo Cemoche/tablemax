@@ -21,6 +21,11 @@ struct Fixture {
 
 /// A manager with one saved ClickHouse connection to `url` (`database` as given).
 async fn fixture(url: &str, database: Option<String>) -> Fixture {
+    fixture_tagged(url, database, EnvTag::Local).await
+}
+
+/// [`fixture`] with the connection tagged `env_tag`.
+async fn fixture_tagged(url: &str, database: Option<String>, env_tag: EnvTag) -> Fixture {
     let p = common::params_from_url(url, DriverKind::ClickHouse);
     let dir = tempfile::tempdir().unwrap();
     let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
@@ -36,7 +41,7 @@ async fn fixture(url: &str, database: Option<String>) -> Fixture {
         id: String::new(),
         name: "ch".into(),
         color: "#888".into(),
-        env_tag: EnvTag::Local,
+        env_tag,
         kind: DriverKind::ClickHouse,
         host: p.host.clone(),
         port: p.port,
@@ -270,6 +275,82 @@ async fn changes_apply_refused_on_clickhouse() {
             .await
             .unwrap();
         assert_eq!(count, RowCount::Exact(3), "nothing was written");
+        drop_table(&url, &table).await;
+        f.mgr.close_workspace(&ws).await.unwrap();
+    }
+}
+
+/// Safe mode on a `prod` connection (default mode: confirm writes): a SQL tab's read runs
+/// at once, a write (`ALTER … DELETE`) is refused until confirmed, before anything is sent;
+/// the statements that ran are in the history.
+#[tokio::test]
+async fn execute_batch_on_prod_confirms_clickhouse_writes_only() {
+    use std::sync::Mutex;
+    use tablemax_lib::error::ErrorKind;
+    use tablemax_lib::manager::ExecEvent;
+    for url in common::clickhouse_urls() {
+        let f = fixture_tagged(&url, Some("tablemax_test".into()), EnvTag::Prod).await;
+        let ws = f.mgr.open_workspace(&f.id, None, None, None).await.unwrap().workspace_id;
+        let table = format!("tmx_ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        create(&url, &table).await;
+        let sid = f.mgr.open_sql_session(&ws).await.unwrap();
+        let batch = |sql: String, confirmed: bool| {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = {
+                let events = events.clone();
+                move |e: ExecEvent| {
+                    let s = match &e {
+                        ExecEvent::StatementStarted { index } => format!("started{index}"),
+                        ExecEvent::StatementFinished { index, .. } => format!("finished{index}"),
+                        ExecEvent::StatementFailed { index, error, .. } => {
+                            format!("failed{index}:{:?}:{}", error.kind, error.message)
+                        }
+                        ExecEvent::BatchFinished { cancelled } => format!("batch:{cancelled}"),
+                    };
+                    events.lock().unwrap().push(s);
+                }
+            };
+            let (mgr, sid) = (&f.mgr, sid.clone());
+            async move {
+                let r = mgr.execute_batch(&sid, vec![sql], confirmed, sink).await.map_err(|e| e.kind);
+                let got = events.lock().unwrap().clone();
+                (r, got)
+            }
+        };
+        let select = format!("SELECT count() AS n FROM tablemax_test.{table}");
+        let (r, events) = batch(select.clone(), false).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(events, ["started0", "finished0", "batch:false"]);
+        let delete = format!("ALTER TABLE tablemax_test.{table} DELETE WHERE id = 1");
+        let (r, events) = batch(delete.clone(), false).await;
+        assert_eq!(r, Err(ErrorKind::ConfirmationRequired));
+        assert!(events.is_empty(), "nothing ran: {events:?}");
+        let count = f
+            .mgr
+            .table_count(&ws, &table_ref(&table), &[], FilterCombine::And, 100)
+            .await
+            .unwrap();
+        assert_eq!(count, RowCount::Exact(3), "nothing was deleted");
+        let (r, events) = batch(delete.clone(), true).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(events, ["started0", "finished0", "batch:false"]);
+        // The history keeps what ran (it is written off the response path).
+        let mut sqls = Vec::new();
+        for _ in 0..40 {
+            sqls = f
+                .mgr
+                .history_list(&f.id, None, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| h.sql)
+                .collect();
+            if sqls.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(sqls.contains(&select) && sqls.contains(&delete), "{sqls:?}");
         drop_table(&url, &table).await;
         f.mgr.close_workspace(&ws).await.unwrap();
     }
