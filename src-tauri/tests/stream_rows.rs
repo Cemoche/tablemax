@@ -1,8 +1,9 @@
-//! `Session::stream_rows` on every engine (PostgreSQL, MySQL, MariaDB, SQLite): every row
+//! `Session::stream_rows` on every engine (PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse): every row
 //! past the SQL-tab cap, whole values, bound parameters, rows delivered while the statement
 //! still runs, cancellation, a reader that goes away, and the one-statement rule.
 //!
-//! Each test builds its own schema (PostgreSQL schema, MySQL/MariaDB database, SQLite file)
+//! Each test builds its own schema (PostgreSQL schema, MySQL/MariaDB/ClickHouse database,
+//! SQLite file)
 //! holding `big` (`ROWS` rows: `id`, `label`). `big a CROSS JOIN big b` is the result too
 //! large to hold: 625 million rows (about 12 GB as text), which no driver could read
 //! before sending its first batch. Schemas are dropped at the end, even when an assertion
@@ -13,16 +14,19 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
+use common::{clickhouse_urls, mysql_urls, params_from_url, pg_urls, ssl, unique_schema};
+use tablemax_lib::driver::clickhouse::session::ClickHouseSession;
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_page,
 };
 use tablemax_lib::driver::sqlite::connect_sqlite;
+use tablemax_lib::driver::tls::SslMode;
 use tablemax_lib::driver::{
-    ColumnMeta, ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, RowBatch,
-    STREAM_BATCH_ROWS, STREAM_QUEUE, Session, SortDir,
+    ByteBudget, ColumnMeta, ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest,
+    RowBatch, RowSender, STREAM_BATCH_ROWS, STREAM_IN_FLIGHT_BYTES, STREAM_QUEUE, Session,
+    SortDir,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::manager::CANCEL_RESEND_INTERVAL;
@@ -55,10 +59,7 @@ impl Drop for Cleanup {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let s = match params.kind {
-                    DriverKind::Postgres => connect_postgres(&params).await,
-                    _ => connect_mysql(&params).await,
-                };
+                let s = connect_server(&params).await;
                 if let Ok(s) = s {
                     let _ = s.execute(&sql).await;
                     let _ = s.close().await;
@@ -66,6 +67,15 @@ impl Drop for Cleanup {
             });
         })
         .join();
+    }
+}
+
+/// A session on the server of `params` (PostgreSQL, MySQL / MariaDB, ClickHouse).
+async fn connect_server(params: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    match params.kind {
+        DriverKind::Postgres => connect_postgres(params).await,
+        DriverKind::ClickHouse => Ok(Arc::new(ClickHouseSession::connect(params).await?)),
+        _ => connect_mysql(params).await,
     }
 }
 
@@ -137,6 +147,17 @@ impl Fx {
                 ))
                 .await;
             }
+            DriverKind::ClickHouse => {
+                self.run(&format!(
+                    "CREATE TABLE {big} (id UInt32, label String) ENGINE = MergeTree ORDER BY id"
+                ))
+                .await;
+                self.run(&format!(
+                    "INSERT INTO {big} SELECT number + 1, concat('row ', toString(number + 1)) \
+                     FROM numbers({ROWS})"
+                ))
+                .await;
+            }
             _ => {
                 self.run(&format!(
                     "CREATE TABLE {big} (id INTEGER PRIMARY KEY, label TEXT NOT NULL)"
@@ -198,10 +219,7 @@ impl Fx {
     /// A second connection to the same server.
     async fn other(&self) -> Arc<dyn Session> {
         let p = self.params.as_ref().expect("a server engine");
-        match self.kind {
-            DriverKind::Postgres => connect_postgres(p).await.unwrap(),
-            _ => connect_mysql(p).await.unwrap(),
-        }
+        connect_server(p).await.unwrap()
     }
 
     /// Seen from another connection, the session (`id`, from [`Self::backend_id`]) holds
@@ -255,6 +273,31 @@ impl Fx {
                     .await
                     .unwrap_or_else(|e| panic!("{k:?}: big still locked: {e:?}"));
                 o.execute("UNLOCK TABLES").await.unwrap();
+                o.close().await.unwrap();
+            }
+            DriverKind::ClickHouse => {
+                // No transaction or lock: the server runs nothing of the test's database any
+                // more (the stream's query is gone, killed or ended).
+                let o = self.other().await;
+                let schema = self.schema.clone();
+                let gone = tokio::time::timeout(STATEMENT_STOPS, async {
+                    loop {
+                        let rs = o
+                            .query(&plain(format!(
+                                "SELECT count() FROM system.processes \
+                                 WHERE position(query, '{schema}') > 0 \
+                                 AND position(query, 'system.processes') = 0"
+                            )))
+                            .await
+                            .unwrap();
+                        if rs.rows[0][0] == CellValue::Int(0) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await;
+                assert!(gone.is_ok(), "{k:?}: the query still runs on the server");
                 o.close().await.unwrap();
             }
             _ => {
@@ -397,6 +440,28 @@ async fn mysql_fixture(url: &str, kind: DriverKind) -> Fx {
     fx
 }
 
+async fn clickhouse_fixture(url: &str) -> Fx {
+    let mut params = params_from_url(url, DriverKind::ClickHouse);
+    params.ssl = ssl(SslMode::Disable, None);
+    let s = connect_server(&params).await.unwrap();
+    let schema = unique_schema();
+    let fx = Fx {
+        s,
+        kind: DriverKind::ClickHouse,
+        params: Some(params.clone()),
+        path: None,
+        _cleanup: Some(Cleanup {
+            params,
+            sql: format!("DROP DATABASE IF EXISTS `{schema}` SYNC"),
+        }),
+        _dir: None,
+        schema: schema.clone(),
+    };
+    fx.run(&format!("CREATE DATABASE `{schema}`")).await;
+    fx.seed().await;
+    fx
+}
+
 async fn sqlite_fixture() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.db");
@@ -430,7 +495,7 @@ fn mysql_targets() -> Vec<(String, DriverKind)> {
         .collect()
 }
 
-/// Every fixture: PostgreSQL, MySQL, MariaDB, SQLite.
+/// Every fixture: PostgreSQL, MySQL, MariaDB, SQLite, ClickHouse.
 async fn all_fixtures() -> Vec<Fx> {
     let mut out = Vec::new();
     for url in pg_urls() {
@@ -440,6 +505,9 @@ async fn all_fixtures() -> Vec<Fx> {
         out.push(mysql_fixture(&url, kind).await);
     }
     out.push(sqlite_fixture().await);
+    for url in clickhouse_urls() {
+        out.push(clickhouse_fixture(&url).await);
+    }
     out
 }
 
@@ -583,6 +651,12 @@ async fn values_are_whole() {
                  e text, z text",
                 format!("decode('{hex}', 'hex')"),
             ),
+            // `JSON` holds objects only: the array is a `String` (text, like SQLite's).
+            DriverKind::ClickHouse => (
+                "id UInt32, t String, j String, b String, n Int64, d Decimal(38, 9), \
+                 e String, z Nullable(String)",
+                format!("unhex('{hex}')"),
+            ),
             DriverKind::MySql | DriverKind::MariaDb => (
                 "id int PRIMARY KEY, t longtext, j json, b blob, n bigint, d decimal(38,9), \
                  e text, z text",
@@ -595,11 +669,16 @@ async fn values_are_whole() {
                 format!("X'{hex}'"),
             ),
         };
-        fx.run(&format!("CREATE TABLE {wide} ({types})")).await;
-        let d_literal = if k == DriverKind::Sqlite {
-            format!("'{decimal}'")
+        let engine = if k == DriverKind::ClickHouse {
+            " ENGINE = MergeTree ORDER BY id"
         } else {
-            decimal.to_string()
+            ""
+        };
+        fx.run(&format!("CREATE TABLE {wide} ({types}){engine}")).await;
+        let d_literal = match k {
+            DriverKind::Sqlite => format!("'{decimal}'"),
+            DriverKind::ClickHouse => format!("toDecimal128('{decimal}', 9)"),
+            _ => decimal.to_string(),
         };
         fx.run(&format!(
             "INSERT INTO {wide} VALUES (1, '{text}', '{json}', {bin}, 9007199254740993, \
@@ -613,7 +692,7 @@ async fn values_are_whole() {
         assert_eq!(task.await.unwrap().unwrap(), 1, "{k:?}");
         let row = &rows[0];
         assert_eq!(row[0], CellValue::Text(text.clone()), "{k:?}: text");
-        let want_json = if k == DriverKind::Sqlite {
+        let want_json = if matches!(k, DriverKind::Sqlite | DriverKind::ClickHouse) {
             CellValue::Text(json.clone())
         } else {
             CellValue::Json(json.clone())
@@ -884,10 +963,10 @@ async fn cancel_with_params_clears_the_bound_values() {
     for fx in all_fixtures().await {
         let k = fx.kind;
         let big = fx.q("big");
-        let placeholder = if fx.d() == Dialect::Postgres {
-            "CAST($1::text AS integer)"
-        } else {
-            "?"
+        let placeholder = match fx.d() {
+            Dialect::Postgres => "CAST($1::text AS integer)",
+            Dialect::ClickHouse => "{p1:UInt32}",
+            _ => "?",
         };
         for round in 0..3 {
             let id = fx.backend_id().await;
@@ -997,16 +1076,15 @@ async fn stream_refuses_writes() {
     for fx in all_fixtures().await {
         let k = fx.kind;
         let big = fx.q("big");
-        let placeholder = if fx.d() == Dialect::Postgres {
-            "CAST($1::text AS integer)"
-        } else {
-            "?"
+        let placeholder = match fx.d() {
+            Dialect::Postgres => "CAST($1::text AS integer)",
+            Dialect::ClickHouse => "{p1:UInt32}",
+            _ => "?",
         };
         let mut refused = vec![
             plain(format!("DELETE FROM {big}")),
             plain(format!("UPDATE {big} SET label = 'x'")),
             plain(format!("INSERT INTO {big} (id, label) VALUES (0, 'x')")),
-            plain(format!("SELECT id FROM {big} FOR UPDATE")),
             Statement {
                 sql: format!("DELETE FROM {big} WHERE id > {placeholder}"),
                 params: vec![SqlParam::Text("0".into())],
@@ -1021,7 +1099,16 @@ async fn stream_refuses_writes() {
             DriverKind::MariaDb | DriverKind::Sqlite => {
                 refused.push(plain(format!("DELETE FROM {big} RETURNING id")));
             }
+            DriverKind::ClickHouse => {
+                refused.push(plain(format!("ALTER TABLE {big} DELETE WHERE 1")));
+                refused.push(plain(format!("SELECT id FROM {big} INTO OUTFILE 'x.tsv'")));
+                // A read whose own output format the export could not decode.
+                refused.push(plain(format!("SELECT id FROM {big} FORMAT JSONEachRow")));
+            }
             _ => refused.push(plain(format!("SELECT id INTO @x FROM {big} LIMIT 1"))),
+        }
+        if k != DriverKind::ClickHouse {
+            refused.push(plain(format!("SELECT id FROM {big} FOR UPDATE")));
         }
         for stmt in refused {
             let what = format!("{k:?}: {}", stmt.sql);
@@ -1047,10 +1134,10 @@ async fn stream_refuses_two_statements() {
     for fx in all_fixtures().await {
         let k = fx.kind;
         let big = fx.q("big");
-        let placeholder = if fx.d() == Dialect::Postgres {
-            "$1::text"
-        } else {
-            "?"
+        let placeholder = match fx.d() {
+            Dialect::Postgres => "$1::text",
+            Dialect::ClickHouse => "{p1:String}",
+            _ => "?",
         };
         for stmt in [
             plain(format!("SELECT id FROM {big}; DELETE FROM {big}")),
@@ -1070,5 +1157,91 @@ async fn stream_refuses_two_statements() {
             );
         }
         fx.assert_usable().await;
+    }
+}
+
+/// ClickHouse (#366), as an export reads: wide rows (about 200 MB in all) through the byte
+/// budget of a file export, a reader slower than the server. The bytes held never pass the
+/// budget (no batch here is larger than it), every row arrives whole and in order. Then
+/// the same with the budget closed mid-way (the export gone): the stream ends `Cancelled`,
+/// the query is gone from the server, the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clickhouse_stream_is_bounded_by_the_byte_budget() {
+    const WIDE: usize = 2_000;
+    const WIDTH: usize = 100_000;
+    for url in clickhouse_urls() {
+        let fx = clickhouse_fixture(&url).await;
+        let k = fx.kind;
+        // Built by the server as it is read: nothing to seed.
+        let stmt = plain(format!(
+            "SELECT number, repeat('x', {WIDTH}) AS pad FROM numbers({WIDE}) \
+             /* {} */",
+            fx.schema
+        ));
+        let budget = ByteBudget::new(STREAM_IN_FLIGHT_BYTES);
+        let (tx, mut rx) = mpsc::channel(STREAM_QUEUE);
+        let sender = RowSender::new(tx, budget.clone());
+        let task = {
+            let (s, stmt) = (fx.s.clone(), stmt.clone());
+            tokio::spawn(async move { s.stream_rows(&stmt, sender).await })
+        };
+        let reader = {
+            let budget = budget.clone();
+            async move {
+                let mut next = 0u64;
+                while let Some(batch) = rx.recv().await {
+                    let held = budget.held_for(batch.bytes());
+                    if let RowBatch::Rows(rows) = batch {
+                        for row in rows {
+                            assert_eq!(row[0], CellValue::Int(next as i64));
+                            assert!(matches!(&row[1], CellValue::Text(t) if t.len() == WIDTH));
+                            next += 1;
+                        }
+                        // A slow disk.
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    drop(held);
+                }
+                next
+            }
+        };
+        let read = tokio::time::timeout(Duration::from_secs(120), reader)
+            .await
+            .expect("the stream ends");
+        assert_eq!(read, WIDE as u64);
+        assert_eq!(task.await.unwrap().unwrap(), WIDE as u64);
+        assert!(
+            budget.peak() <= STREAM_IN_FLIGHT_BYTES,
+            "{k:?}: {} bytes held at once",
+            budget.peak()
+        );
+        assert_eq!(budget.held(), 0);
+
+        // The export goes away mid-way: its budget closes. A budget of one byte lets one
+        // batch out at a time: the driver waits in the budget, not in the channel.
+        let budget = ByteBudget::new(1);
+        let (tx, mut rx) = mpsc::channel(STREAM_QUEUE);
+        let sender = RowSender::new(tx, budget.clone());
+        let endless = fx.endless();
+        let task = {
+            let s = fx.s.clone();
+            tokio::spawn(async move { s.stream_rows(&endless, sender).await })
+        };
+        let held = tokio::time::timeout(DEADLINE, async {
+            loop {
+                match rx.recv().await.expect("rows") {
+                    RowBatch::Columns(_) => {}
+                    batch => return budget.held_for(batch.bytes()),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{k:?}: no rows"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!task.is_finished(), "{k:?}: the stream waits for the budget");
+        budget.close();
+        ends_cancelled(k, task, "budget closed").await;
+        drop(held);
+        fx.assert_after_reader_gone(None).await;
     }
 }
