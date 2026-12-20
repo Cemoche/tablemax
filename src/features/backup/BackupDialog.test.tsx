@@ -263,6 +263,13 @@ test("missing_tool_shows_install_help_and_disables", async () => {
   await userEvent.click(await screen.findByRole("button", { name: S.openSettings }));
   expect(onClose).toHaveBeenCalled();
   expect(useChrome.getState().settingsRequest).toBe(before + 1);
+  // On the Backup Tools section, not on General.
+  expect(useChrome.getState().settingsSection).toBe("backupTools");
+});
+
+test("the install help is one set of lines shared with the Backup Tools settings", () => {
+  expect(strings.backup.install).toBe(strings.backupTools.install);
+  expect(strings.backup.installLabel).toBe(strings.backupTools.installLabel);
 });
 
 test("warnings_shown", async () => {

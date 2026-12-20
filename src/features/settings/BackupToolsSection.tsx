@@ -23,7 +23,7 @@ const pgDumpMajor = (version: string) => Number.parseInt(version, 10);
  * index) and Add Folder… (the folder dialog is opened by Rust: no path ever leaves the
  * page). The first scan runs when the section is first shown; Rescan scans again.
  */
-export function BackupToolsSection({ shown }: { shown: boolean }) {
+export function BackupToolsSection({ shown, focusHeading = false }: { shown: boolean; focusHeading?: boolean }) {
   const [state, setState] = useState<BackupToolsState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
@@ -32,6 +32,12 @@ export function BackupToolsSection({ shown }: { shown: boolean }) {
   const started = useRef(false);
   const live = useRef(true);
   const addErrorId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+
+  // Opened on this section (the backup window's "Open Settings…"): the heading takes the focus.
+  useEffect(() => {
+    if (focusHeading) heading.current?.focus();
+  }, [focusHeading]);
 
   useEffect(() => {
     live.current = true;
@@ -102,7 +108,7 @@ export function BackupToolsSection({ shown }: { shown: boolean }) {
     <>
       <section aria-labelledby={`${addErrorId}-tools`} className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-3">
-          <h3 id={`${addErrorId}-tools`} className="font-semibold">
+          <h3 id={`${addErrorId}-tools`} ref={heading} tabIndex={-1} className="font-semibold outline-none focus-visible:focus-ring">
             {B.toolsTitle}
           </h3>
           <button type="button" className={button} {...softDisabled(busy, () => void scan())}>

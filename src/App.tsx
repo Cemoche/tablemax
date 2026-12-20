@@ -25,7 +25,7 @@ import { TooltipLayer } from "./features/chrome/TooltipLayer";
 import { CommandPalette } from "./features/palette/CommandPalette";
 import { useWindowTitle } from "./features/workspace/useWindowTitle";
 import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
-import { useChrome, useOnRequest } from "./stores/chrome";
+import { type SettingsSectionRequest, useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
 import { QueryTabConnectConfirm } from "./features/workspace/QueryTabConnectConfirm";
 import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
@@ -99,6 +99,12 @@ function App() {
     };
   }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // The section the dialog opens on (null: General).
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionRequest | null>(null);
+  const openSettings = (section: SettingsSectionRequest | null) => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  };
   const listSearch = useRef<HTMLInputElement>(null);
   /** Where the focus goes once the list is back on screen: its search, or the selected row. */
   const pendingFocus = useRef<"search" | "row" | null>(null);
@@ -202,17 +208,17 @@ function App() {
   );
 
   // Mod+, opens the settings (a modifier combo, so it is fine while typing; not over a modal).
-  useAction("settings.open", () => setSettingsOpen(true));
+  useAction("settings.open", () => openSettings(null));
   // The macOS menu's "Settings…" (event `menu-action`): the same action, by its id.
   // "Check for Updates…" of the same menu: a manual check, answered in the update dialog.
   useMenuActions({
-    "settings.open": () => setSettingsOpen(true),
+    "settings.open": () => openSettings(null),
     "updates.check": () => void useUpdates.getState().checkNow({ dialog: true }),
   });
   // The gears of the toolbar (connections screen) and of the sidebar footer.
   useOnRequest(
     useChrome((s) => s.settingsRequest),
-    () => setSettingsOpen(true),
+    () => openSettings(useChrome.getState().settingsSection),
   );
   useFontShortcuts();
   // Spec §5.3 / §5.5: Ctrl+N a new connection's form, Ctrl+Shift+K the connection list,
@@ -420,7 +426,9 @@ function App() {
           </main>
         )}
       </div>
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsDialog initialSection={settingsSection ?? undefined} onClose={() => setSettingsOpen(false)} />
+      )}
       {/* After the settings: an update found by their Check Now shows above them. */}
       <UpdateQuestion />
       <UpdateDialog />
