@@ -586,6 +586,11 @@ const SETTINGS_OTHER: &[&str] = &[
     "MAX_THREADS = 2",
     "max_threads = toUInt8(2)",
     "max_threads = max_threads",
+    // A limit lifted, or a value that may convert to 0 (#624).
+    "max_execution_time = 0",
+    "max_memory_usage = 0",
+    "max_threads = DEFAULT",
+    "max_result_rows = '0'",
 ];
 
 const FORMATS: &[&str] = &[
@@ -770,6 +775,14 @@ const PLACES: &[&str] = &[
     "DESCRIBE TABLE {}",
     "EXPLAIN SELECT * FROM {}",
     "SELECT * FROM {} SETTINGS max_threads = 1",
+    // An alias that looks like the end of an operator, parentheses, `IN`, `ARRAY JOIN`
+    // (#624; 25.8 refuses a table function after the last two).
+    "SELECT 1 AS distinct FROM {} LIMIT 1",
+    "SELECT 1 AS fill FROM {} LIMIT 1",
+    "SELECT count() FROM ({})",
+    "SELECT count() FROM t, ({})",
+    "SELECT 1 IN {}",
+    "SELECT count() FROM t ARRAY JOIN {}",
 ];
 
 /// Scalar calls the classifier refuses by name (`readonly = 1` runs them).
@@ -1044,7 +1057,9 @@ fn the_servers_functions_and_settings_match_the_lists() {
         );
         assert_eq!(r.body.trim(), "[]", "{}: unknown settings", server.label);
         for name in HARMLESS_SETTINGS {
-            let sql = format!("SELECT 1 SETTINGS {name} = DEFAULT");
+            // A limit only to a number of at least 1 (#624).
+            let value = if name.starts_with("max_") { "1" } else { "DEFAULT" };
+            let sql = format!("SELECT 1 SETTINGS {name} = {value}");
             assert_eq!(ch(&sql), StatementClass::Read, "{sql}");
         }
     }
@@ -1103,6 +1118,10 @@ const READ_CORPUS: &[&str] = &[
     "EXPLAIN PLAN actions = 1 SELECT id FROM t",
     "EXPLAIN SYNTAX SELECT 1",
     "EXPLAIN AST SELECT id FROM t;",
+    // `FROM` ending `WITH FILL`, not followed by tables; aliases (#624).
+    "SELECT number FROM numbers(3) ORDER BY number WITH FILL FROM toUInt64(0) TO 5",
+    "SELECT 1 AS distinct FROM numbers(1)",
+    "SELECT 1 AS fill FROM numbers(1)",
 ];
 
 #[test]
@@ -1153,6 +1172,17 @@ const WRITE_CORPUS: &[&str] = &[
     "SELECT count() FROM viewIfPermitted(SELECT 1 AS a ELSE url('http://h/', CSV, 'a UInt8'))",
     "DESCRIBE TABLE url('http://127.0.0.1:1/x', CSV)",
     "SELECT * APPLY(file) FROM (SELECT 'nope' AS a)",
+    // A name after an alias that looks like `IS DISTINCT` / `WITH FILL`, in parentheses,
+    // after `IN` or `ARRAY JOIN` (#624).
+    "SELECT 1 AS distinct FROM someNewFunction()",
+    "SELECT 1 AS fill FROM someNewFunction()",
+    "SELECT is distinct FROM someNewFunction()",
+    "SELECT with fill FROM someNewFunction()",
+    "SELECT count() FROM (someNewFunction(1))",
+    "SELECT 1 IN someNewFunction(1)",
+    "SELECT 1 FROM t ARRAY JOIN someNewFunction()",
+    // Limits lifted (#624).
+    "SELECT 1 SETTINGS max_memory_usage = 0, max_execution_time = 0",
 ];
 
 #[test]
@@ -1234,6 +1264,20 @@ const KNOWN_REFUSALS: &[(&str, Accepted)] = &[
     ),
     (
         "SELECT 1 SETTINGS use_query_cache = 0",
+        Accepted::WithReadonly2,
+    ),
+    // A scalar where a newer server might call a table function, a limit lifted (#624).
+    ("SELECT 1 IN tuple(1, 2)", Accepted::ByTheOracle),
+    (
+        "SELECT x FROM (SELECT 1 AS x) ARRAY JOIN range(2) AS y",
+        Accepted::ByTheOracle,
+    ),
+    (
+        "SELECT 1 SETTINGS max_execution_time = 0",
+        Accepted::WithReadonly2,
+    ),
+    (
+        "SELECT 1 SETTINGS max_threads = DEFAULT",
         Accepted::WithReadonly2,
     ),
 ];
