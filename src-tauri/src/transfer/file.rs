@@ -469,8 +469,10 @@ impl PartFile {
     /// [`FileSink::commit`]); returns its size. Blocking. On error the part is removed.
     pub fn commit(mut self) -> AppResult<u64> {
         let moved = (|| {
+            // Write access: Windows' `FlushFileBuffers` (`sync_all`) refuses a read-only handle.
             let file = fs::OpenOptions::new()
                 .read(true)
+                .write(true)
                 .open(&self.path)
                 .map_err(|e| io_err("could not write the file", e))?;
             if !file
