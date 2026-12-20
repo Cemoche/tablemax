@@ -17,7 +17,14 @@
 //!   - `VerifyCa` exists for PostgreSQL only (MySQL and MariaDB connections never offer it).
 //!   - `VerifyFull` without a CA file: `pg_dump` uses `sslrootcert=system` (libpq 16 and
 //!     later; an older `pg_dump` is refused), MySQL and MariaDB tools are refused (they
-//!     cannot check against the system's roots by a flag).
+//!     cannot check against the system's roots by a flag). Not even MariaDB 11.4 or later
+//!     (#977): without a CA file Connector/C 3.4 does load the system's roots, but a failed
+//!     chain or host name check is not fatal there (`send_client_reply_packet`: only with
+//!     a CA file, or a failure other than trust / name, does it stop); it then settles for
+//!     the server's zero-configuration proof, which binds the certificate to the password
+//!     hash, not to the host name. `tests/backup_mariadb_tls.rs` shows it with the real
+//!     11.4 tool: no CA, a host the certificate does not name, a chain no system root
+//!     signs, and the dump runs; with a CA file the same name is refused.
 //!   - `VerifyFull` through the SSH relay: refused for MySQL and MariaDB (the tool dials
 //!     `127.0.0.1`: MySQL's would check the certificate against that name, MariaDB's
 //!     Connector/C 3.4 checks no name at all on a loopback address); `pg_dump` keeps
