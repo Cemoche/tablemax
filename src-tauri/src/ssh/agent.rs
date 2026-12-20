@@ -52,6 +52,11 @@ const LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
 /// identities request a tunnel's authentication makes.
 pub(crate) const TRY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The most the search for an agent takes: every place [`agent_endpoints`] can list (three
+/// on Windows) tried for [`TRY_TIMEOUT`]. It comes before the handshake's own deadline, and
+/// both fit in the manager's `SSH_OPEN_TIMEOUT` (#549).
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Systems whose agents are looked for differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentOs {
@@ -298,7 +303,12 @@ fn old_pageant(tried: &[AgentEndpoint]) -> bool {
 /// The first agent that answers, in the order of [`agent_endpoints`] for this system.
 pub async fn connect_agent() -> AppResult<DynAgent> {
     let sock = std::env::var_os("SSH_AUTH_SOCK");
-    first_answering(&agent_endpoints(AgentOs::current(), sock.as_deref())).await
+    let endpoints = agent_endpoints(AgentOs::current(), sock.as_deref());
+    // Each try is bounded already; this keeps the whole search within what the opening's
+    // budgets count on.
+    tokio::time::timeout(SEARCH_TIMEOUT, first_answering(&endpoints))
+        .await
+        .unwrap_or_else(|_| Err(unavailable(&endpoints, false)))
 }
 
 /// The comments of the keys the agent holds (for the CI test and a future interface).
@@ -326,6 +336,18 @@ mod tests {
     }
 
     use AgentEndpoint::OpenSshService as Service;
+
+    /// [`SEARCH_TIMEOUT`] covers the longest list of places to look in.
+    #[test]
+    fn the_search_bound_covers_every_endpoint() {
+        let lists = [
+            agent_endpoints(AgentOs::Unix, Some(OsStr::new("/tmp/a"))),
+            agent_endpoints(AgentOs::Windows, None),
+            agent_endpoints(AgentOs::Windows, Some(OsStr::new(r"\\.\pipe\my-agent"))),
+        ];
+        let most = lists.iter().map(Vec::len).max().unwrap() as u32;
+        assert!(TRY_TIMEOUT * most <= SEARCH_TIMEOUT);
+    }
 
     #[test]
     fn unix_uses_ssh_auth_sock_only() {
