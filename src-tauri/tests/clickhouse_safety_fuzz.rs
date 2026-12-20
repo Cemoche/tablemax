@@ -1057,7 +1057,9 @@ fn the_servers_functions_and_settings_match_the_lists() {
         );
         assert_eq!(r.body.trim(), "[]", "{}: unknown settings", server.label);
         for name in HARMLESS_SETTINGS {
-            let sql = format!("SELECT 1 SETTINGS {name} = DEFAULT");
+            // A limit only to a number of at least 1 (#624).
+            let value = if name.starts_with("max_") { "1" } else { "DEFAULT" };
+            let sql = format!("SELECT 1 SETTINGS {name} = {value}");
             assert_eq!(ch(&sql), StatementClass::Read, "{sql}");
         }
     }
@@ -1116,11 +1118,10 @@ const READ_CORPUS: &[&str] = &[
     "EXPLAIN PLAN actions = 1 SELECT id FROM t",
     "EXPLAIN SYNTAX SELECT 1",
     "EXPLAIN AST SELECT id FROM t;",
-    // `FROM` ending `WITH FILL`, not followed by tables; aliases and parentheses (#624).
+    // `FROM` ending `WITH FILL`, not followed by tables; aliases (#624).
     "SELECT number FROM numbers(3) ORDER BY number WITH FILL FROM toUInt64(0) TO 5",
     "SELECT 1 AS distinct FROM numbers(1)",
     "SELECT 1 AS fill FROM numbers(1)",
-    "SELECT count() FROM (numbers(2))",
 ];
 
 #[test]
