@@ -922,7 +922,18 @@ mod tests {
     async fn tool_relay_says_why_the_tool_got_nothing() {
         let (server, _) = doubling_server().await;
         let (mut relay, _) = tool_relay(server).await;
-        relay.serve(u32::MAX - 1);
+        // A process that has ended (and was reaped): it holds nothing.
+        let ended = {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--list", "--exact", "no_such_test"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        };
+        relay.serve(ended);
         let mut other = TcpStream::connect(relay.local_addr()).await.unwrap();
         assert_eq!(read_to_close(&mut other).await, b"");
         let e = relay.failure().expect("a reason");
