@@ -2869,6 +2869,26 @@ impl SessionManager {
         Ok(info)
     }
 
+    /// `Invalid` ("not supported by this connection") for a workspace whose engine edits no
+    /// rows in the grid (`Capabilities::grid_editing` false: ClickHouse, MongoDB, Redis):
+    /// the grid's write paths (`changes_apply`, `changes_preview`, `cell_value`) stop here,
+    /// before any statement and before the commit slot.
+    fn refuse_without_grid_editing(&self, workspace_id: &str) -> AppResult<()> {
+        let kind = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| ws.config.kind)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if driver::capabilities(kind).grid_editing {
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorKind::Invalid,
+            "not supported by this connection",
+        ))
+    }
+
     /// Forgets the cached metadata of `obj` (no-op when absent or the workspace is closed).
     pub fn invalidate_table_info(&self, workspace_id: &str, obj: &ObjectRef) {
         if let Some(ws) = self.state().workspaces.get_mut(workspace_id) {
@@ -2932,6 +2952,7 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
+        self.refuse_without_grid_editing(workspace_id)?;
         let (browse, _, stmts) = self
             .build_changes(workspace_id, tab, obj, changes)
             .await?;
@@ -3075,6 +3096,9 @@ impl SessionManager {
         confirmed: bool,
         table: TabTable<'_>,
     ) -> AppResult<ApplyOutcome> {
+        // A grid that edits nothing (ClickHouse): refused before anything is read or sent,
+        // and before the commit slot.
+        self.refuse_without_grid_editing(workspace_id)?;
         // Before the safe mode question: a commit for another database is never asked about.
         let epoch = self.epoch_on(workspace_id, tab)?;
         // Nor one for a table that is not the one the tab read (#791).
@@ -3319,6 +3343,7 @@ impl SessionManager {
         key: &RowKey,
         column: &str,
     ) -> AppResult<CellValue> {
+        self.refuse_without_grid_editing(workspace_id)?;
         let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, obj).await?;
         self.on_browse_at(workspace_id, epoch, |browse| {

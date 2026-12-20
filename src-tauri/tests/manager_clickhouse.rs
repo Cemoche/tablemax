@@ -189,3 +189,88 @@ async fn create(url: &str, table: &str) {
 async fn drop_table(url: &str, table: &str) {
     owner(url, &format!("DROP TABLE IF EXISTS tablemax_test.{table} SYNC")).await;
 }
+
+fn table_ref(table: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some("tablemax_test".into()),
+        name: table.into(),
+    }
+}
+
+/// A page through the manager: the structure read (`table_info`), the rows ordered by the
+/// sorting key, and the identity read with them.
+#[tokio::test]
+async fn table_page_through_the_manager() {
+    use tablemax_lib::driver::PageRequest;
+    use tablemax_lib::value::CellValue;
+    for url in common::clickhouse_urls() {
+        let f = fixture(&url, Some("tablemax_test".into())).await;
+        let ws = f.mgr.open_workspace(&f.id, None, None, None).await.unwrap().workspace_id;
+        let table = format!("tmx_ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        create(&url, &table).await;
+        let obj = table_ref(&table);
+        let info = f.mgr.table_info(&ws, &obj).await.unwrap();
+        assert_eq!(info.order_key, ["id"]);
+        assert!(!info.editable());
+        let page = f
+            .mgr
+            .table_page_keyed(
+                &ws,
+                &PageRequest {
+                    object: obj.clone(),
+                    limit: 2,
+                    offset: 0,
+                    sort: None,
+                    filters: Vec::new(),
+                    combine: FilterCombine::And,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.result.rows, vec![vec![CellValue::Int(1)], vec![CellValue::Int(2)]]);
+        assert_eq!(page.table_identity, info.identity);
+        assert!(page.table_identity.is_some());
+        drop_table(&url, &table).await;
+        f.mgr.close_workspace(&ws).await.unwrap();
+    }
+}
+
+/// The grid's write paths are refused before anything is sent: no row changes.
+#[tokio::test]
+async fn changes_apply_refused_on_clickhouse() {
+    use tablemax_lib::driver::dml::{EditValue, RowChange, RowKey};
+    use tablemax_lib::error::ErrorKind;
+    use tablemax_lib::value::CellValue;
+    for url in common::clickhouse_urls() {
+        let f = fixture(&url, Some("tablemax_test".into())).await;
+        let ws = f.mgr.open_workspace(&f.id, None, None, None).await.unwrap().workspace_id;
+        let table = format!("tmx_ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        create(&url, &table).await;
+        let obj = table_ref(&table);
+        let key = RowKey(vec![("id".into(), CellValue::Int(1))]);
+        let changes = vec![
+            RowChange::Insert {
+                values: vec![("id".into(), EditValue::Text("9".into()))],
+            },
+            RowChange::Delete { key: key.clone() },
+        ];
+        let refused = |e: tablemax_lib::error::AppError| {
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, "not supported by this connection")
+            );
+        };
+        refused(f.mgr.changes_apply(&ws, &obj, &changes, true).await.unwrap_err());
+        refused(f.mgr.changes_apply(&ws, &obj, &changes, false).await.unwrap_err());
+        refused(f.mgr.changes_preview(&ws, &obj, &changes).await.unwrap_err());
+        refused(f.mgr.cell_value(&ws, &obj, &key, "id").await.unwrap_err());
+        let count = f
+            .mgr
+            .table_count(&ws, &obj, &[], FilterCombine::And, 100)
+            .await
+            .unwrap();
+        assert_eq!(count, RowCount::Exact(3), "nothing was written");
+        drop_table(&url, &table).await;
+        f.mgr.close_workspace(&ws).await.unwrap();
+    }
+}
