@@ -296,7 +296,8 @@ pub(super) fn cancelled() -> AppError {
 }
 
 /// The dialect of a connection the export can read (`Session::stream_rows`): PostgreSQL,
-/// MySQL / MariaDB, SQLite. Anything else is `Invalid`, before any dialog or file.
+/// MySQL / MariaDB, SQLite, ClickHouse. Anything else is `Invalid`, before any dialog or
+/// file.
 fn exportable(browse: &AnySession) -> AppResult<Dialect> {
     match browse {
         AnySession::Sql(s) => exportable_dialect(s.dialect()),
@@ -309,11 +310,15 @@ fn exportable(browse: &AnySession) -> AppResult<Dialect> {
 /// [`exportable`] for a SQL session's dialect.
 fn exportable_dialect(d: Dialect) -> AppResult<Dialect> {
     match d {
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => Ok(d),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::ClickHouse => Ok(d),
         Dialect::SqlServer => Err(invalid("export is not supported yet on SQL Server")),
-        Dialect::ClickHouse => Err(invalid("export is not supported yet on ClickHouse")),
     }
 }
+
+/// The export of a SQL tab's result runs the tab's statement again on the job's own
+/// connection: not yet on ClickHouse (its tab runs in a server session the job's connection
+/// does not share).
+const RESULT_CLICKHOUSE: &str = "exporting a query result is not supported yet on ClickHouse";
 
 /// A name the dialect can quote as an identifier: not empty, no NUL (no engine has one in
 /// a name, and it would end the statement for some tools), and on MySQL / MariaDB no
@@ -471,7 +476,8 @@ impl Plan {
     /// written as the DDL names it, so the three statements always name the same table:
     /// schema-qualified on PostgreSQL (its DDL is), bare on MySQL / MariaDB (`SHOW CREATE
     /// TABLE` is; a replay in another database never touches the source, as with
-    /// mysqldump) and on SQLite (its stored DDL is).
+    /// mysqldump) and on SQLite (its stored DDL is); qualified on ClickHouse (its `SHOW
+    /// CREATE` is).
     fn sql_target(&self) -> ObjectRef {
         let named = match &self.format {
             ExportFormat::Sql { table: Some(t), .. } if *t != self.object => Some(t.clone()),
@@ -479,7 +485,7 @@ impl Plan {
         };
         named.unwrap_or_else(|| ObjectRef {
             schema: match self.dialect {
-                Dialect::Postgres => self.object.schema.clone(),
+                Dialect::Postgres | Dialect::ClickHouse => self.object.schema.clone(),
                 _ => None,
             },
             name: self.object.name.clone(),
@@ -948,6 +954,9 @@ impl ResultPlan {
             ));
         }
         let dialect = exportable_dialect(dialect)?;
+        if dialect == Dialect::ClickHouse {
+            return Err(invalid(RESULT_CLICKHOUSE));
+        }
         if safety::classify(dialect, sql) != StatementClass::Read {
             return Err(invalid(RESULT_NOT_A_READ));
         }
@@ -1586,7 +1595,11 @@ async fn begin_read(job: &Job, s: &dyn Session) -> AppResult<()> {
         // The first read takes the snapshot (WAL) or the shared lock, both held until the
         // ROLLBACK: no more than one long SELECT holds.
         Dialect::Sqlite => &["PRAGMA query_only = ON", "BEGIN"],
-        Dialect::SqlServer | Dialect::ClickHouse => {
+        // No transaction: every request of the job's ClickHouse connection is its own,
+        // `stream_rows` sends only what the classifier calls a read, under `readonly = 2`
+        // (or the user's own `readonly = 1`).
+        Dialect::ClickHouse => &[],
+        Dialect::SqlServer => {
             return Err(invalid("export is not supported yet by this connection"));
         }
     };
@@ -1623,10 +1636,14 @@ async fn end_read(job: &Job, session: Arc<dyn Session>) {
     job.set_canceller(Arc::new(Idle));
     let end = match session.dialect() {
         // A plain ROLLBACK follows the session's `completion_type` (#826).
-        Dialect::MySql => MYSQL_ROLLBACK,
-        _ => "ROLLBACK",
+        Dialect::MySql => Some(MYSQL_ROLLBACK),
+        // No transaction was opened (`begin_read`).
+        Dialect::ClickHouse => None,
+        _ => Some("ROLLBACK"),
     };
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.execute(end)).await;
+    if let Some(end) = end {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.execute(end)).await;
+    }
     // Past the bound the close goes on in the background; the connection is not used any
     // more, and closing it ends the transaction on the server in any case.
     let close = tokio::spawn(async move { session.close().await });

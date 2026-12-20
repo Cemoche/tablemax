@@ -77,6 +77,9 @@ pub enum Fidelity {
     Preview,
     /// Text and JSON whole (up to [`FULL_FIELD_BYTES`]), bytes as a preview: `query_full`.
     Full,
+    /// Text, JSON and bytes whole (every byte's hex digits), up to [`MAX_ROW_BYTES`] a
+    /// value: `stream_rows` (file exports).
+    Whole,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,6 +585,7 @@ impl TsvDecoder {
             (Stage::Types, _) => MAX_HEADER_LINE_BYTES,
             (Stage::Rows, Fidelity::Preview) => PREVIEW_FIELD_BYTES,
             (Stage::Rows, Fidelity::Full) => FULL_FIELD_BYTES,
+            (Stage::Rows, Fidelity::Whole) => MAX_ROW_BYTES,
         }
     }
 
@@ -608,13 +612,13 @@ impl TsvDecoder {
         if self.stage != Stage::Rows {
             return;
         }
-        if self.field.len > keep as u64 && self.fidelity == Fidelity::Full {
+        if self.field.len > keep as u64 && self.fidelity != Fidelity::Preview {
             self.limit(
                 ErrorKind::Invalid,
                 format!(
                     "a value of {} is larger than {} MiB",
                     self.place(),
-                    FULL_FIELD_BYTES >> 20
+                    keep >> 20
                 ),
             );
         } else if self.row_bytes + self.field.kept.len() > MAX_ROW_BYTES {
@@ -784,7 +788,7 @@ impl TsvDecoder {
                 let cell = if self.field.is_null() {
                     CellValue::Null
                 } else {
-                    types::cell(ty, &self.field.seen(), self.fidelity == Fidelity::Full)
+                    types::cell(ty, &self.field.seen(), self.fidelity)
                 };
                 self.row_bytes += self.field.kept.len() + CELL_BYTES;
                 self.row.push(cell);
@@ -1836,6 +1840,91 @@ mod tests {
         // What the value kept is let go at once.
         assert!(d.buffered_bytes() <= EXCEPTION_TAIL_BYTES + 64, "{}", d.buffered_bytes());
         assert!(d.push(b"\n").is_err(), "stays failed");
+    }
+
+    /// `Whole` (file exports): text, JSON and bytes keep every byte, past `Full`'s cap too;
+    /// a value above `MAX_ROW_BYTES` is refused, never cut.
+    #[test]
+    fn whole_fidelity_keeps_every_byte() {
+        let long = "é".repeat(TEXT_PREVIEW_CHARS * 2);
+        let bin: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let hex: String = bin.iter().map(|b| format!("{b:02x}")).collect();
+        let state = [0u8, 1, 2, 0xff];
+        let body = tsv(
+            &["t", "j", "b", "f", "a", "n"],
+            &[
+                "String",
+                "JSON",
+                "String",
+                "FixedString(4)",
+                "AggregateFunction(uniq, UInt64)",
+                "Nullable(String)",
+            ],
+            &[row(&[
+                long.as_bytes(),
+                format!("\"{long}\"").as_bytes(),
+                &esc(&bin),
+                &esc(&[0xfe, 0, 0, 0]),
+                &esc(&state),
+                b"\\N",
+            ])],
+        );
+        let whole = |pieces: Vec<&[u8]>| {
+            decode_pieces(
+                TsvDecoder::new(Fidelity::Whole, None),
+                pieces,
+                BodyEnd::Complete,
+                None,
+            )
+            .unwrap()
+            .1
+        };
+        let want = vec![vec![
+            CellValue::Text(long.clone()),
+            CellValue::Json(format!("\"{long}\"")),
+            CellValue::Bytes {
+                len: 1000,
+                hex_preview: hex,
+            },
+            CellValue::Bytes {
+                len: 4,
+                hex_preview: "fe000000".into(),
+            },
+            CellValue::Bytes {
+                len: 4,
+                hex_preview: "000102ff".into(),
+            },
+            CellValue::Null,
+        ]];
+        assert_eq!(whole(vec![&body[..]]), want);
+        // Byte by byte: the same.
+        assert_eq!(whole(body.chunks(1).collect()), want);
+
+        // Above `Full`'s cap, still whole.
+        let big = vec![b'a'; FULL_FIELD_BYTES + 10];
+        let mut d = TsvDecoder::new(Fidelity::Whole, None);
+        d.push(b"t\nString\n").unwrap();
+        for c in big.chunks(64 << 10) {
+            d.push(c).unwrap();
+        }
+        d.push(b"\n").unwrap();
+        let rows = d.take_rows();
+        assert!(matches!(&rows[0][0], CellValue::Text(s) if s.len() == big.len()));
+
+        // Above the row cap: refused.
+        let mut d = TsvDecoder::new(Fidelity::Whole, None);
+        d.push(b"t\nString\n").unwrap();
+        let chunk = vec![b'a'; 1 << 20];
+        let mut refused = None;
+        for _ in 0..(MAX_ROW_BYTES >> 20) + 2 {
+            if let Err(e) = d.push(&chunk) {
+                refused = Some(e);
+                break;
+            }
+        }
+        let e = refused.expect("refused above the cap");
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("32 MiB"), "{}", e.message);
     }
 
     #[test]
