@@ -105,7 +105,7 @@ export function BackupToolsSection({ shown, focusHeading = false }: { shown: boo
     <>
       <section aria-labelledby={`${addErrorId}-tools`} className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-3">
-          <h3 id={`${addErrorId}-tools`} ref={heading} tabIndex={-1} className="font-semibold outline-none">
+          <h3 id={`${addErrorId}-tools`} ref={heading} tabIndex={-1} className="font-semibold outline-none focus-visible:focus-ring">
             {B.toolsTitle}
           </h3>
           <button type="button" className={button} {...softDisabled(busy, () => void scan())}>
