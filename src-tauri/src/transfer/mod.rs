@@ -24,6 +24,7 @@ pub mod image;
 pub mod import;
 pub mod infer;
 pub mod jobs;
+pub mod ledger;
 
 use std::sync::Arc;
 use std::time::Duration;
