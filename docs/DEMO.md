@@ -34,7 +34,7 @@ the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
 ClickHouse comes with the test stack: `pnpm demo:db` also seeds the database `tablemax_demo`
 (`events`, one million rows, `daily_events` a materialized view, `country_names` a dictionary,
 `recent_events` a view) and adds **Demo · ClickHouse** (HTTP on port 18123, user `tablemax`,
-password `tablemax`, asked at each connect). It is still behind `TABLEMAX_EXPERIMENTAL=clickhouse`.
+password `tablemax`, asked at each connect).
 
 ## The tour
 

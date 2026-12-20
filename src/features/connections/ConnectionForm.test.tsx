@@ -651,7 +651,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
   test("sql_server_hidden_without_flag: not in the driver list, nothing names it, and its URL is refused", async () => {
     const user = userEvent.setup();
     // Even with MongoDB offered (every build, #76) and the other experimental engines on.
-    render(<ConnectionForm connection={null} redis clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
     expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb", "redis"]);
     expect(document.body.textContent).not.toMatch(/sql server/i);
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
@@ -679,7 +679,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
   test("sql_server_shown_with_flag: port 1433, verify-full for a remote host, prefer locally, its own tile", () => {
     render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
     // After the other SQL engines; the form still opens on PostgreSQL.
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb"]);
     expect(driverOptions().map((o) => o.textContent)).toContain(strings.driver.sqlServer);
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
@@ -697,7 +697,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
 
   test("with MongoDB offered too, SQL Server stays with the SQL engines", () => {
     render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb"]);
   });
 
   test("a saved SQL Server connection keeps its driver without the flag; Copy URL writes sqlserver:// without a password", async () => {
@@ -1864,7 +1864,7 @@ describe("MongoDB (experimental, #70)", () => {
 
   test("mongo_visible_without_flag: MongoDB is offered with every experimental flag off (#76)", () => {
     render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
     // Offered, not chosen: a new connection still starts on PostgreSQL.
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.mongo.uri)).toBeNull();
@@ -2958,7 +2958,7 @@ describe("Redis (experimental, #297)", () => {
 
   test("redis_hidden_without_flag: nothing of Redis shows without the experimental flag", async () => {
     const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
     expect(document.body.textContent).not.toMatch(/redis/i);
     // Its URLs are not valid ones, as before Redis existed: in Import from URL…, and pasted
@@ -2980,7 +2980,7 @@ describe("Redis (experimental, #297)", () => {
     expect(driverOptions()).not.toContain("redis");
     cleanup();
     render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb", "redis"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb", "redis"]);
     // Offered, not chosen: a new connection still starts on PostgreSQL.
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
@@ -3450,9 +3450,9 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
   const storage = () => (screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).value;
   const headerTile = () => document.querySelector("form[data-connection-form] span[aria-hidden='true']");
   const sslNote = () => screen.queryByText(strings.ssl.cleartextWarning, { exact: false });
-  /** A new connection's form on ClickHouse, the experimental flag on. */
+  /** A new connection's form on ClickHouse. */
   const chForm = () => {
-    const view = render(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+    const view = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
     return view;
   };
@@ -3461,63 +3461,33 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
   const anyCall = () =>
     vi.mocked(ipc.connectionSave).mock.calls.length + vi.mocked(ipc.connectionTest).mock.calls.length;
 
-  test("clickhouse_hidden_without_flag: not offered, nothing names it, its URLs are not valid ones", async () => {
-    // Even with every other experimental engine on.
-    const { unmount } = render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb", "redis"]);
-    expect(document.body.textContent).not.toMatch(/clickhouse/i);
-    await importUrl("clickhouse://analyst@ch.example.com:8443/events");
-    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
-    expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
-    expect(document.body.textContent).not.toMatch(/clickhouse/i);
-    fireEvent.click(within(dialog).getByRole("button", { name: strings.url.cancel }));
-    // Pasted in Host: refused like any unknown scheme, never inserted, never read as another engine.
-    for (const url of [`clickhouse://analyst:${SECRET}@ch.example.com/events`, `http://analyst:${SECRET}@ch.example.com:8123`]) {
-      expect(paste(field("Host"), url), url).toBe(false);
-      expect(screen.getByRole("status").textContent, url).toBe(strings.url.invalid);
-      expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
-      expect(field("Host")).toHaveValue("localhost");
-    }
-    expect(document.body.textContent).not.toMatch(new RegExp(`clickhouse|${SECRET}`, "i"));
-    expect(document.body.innerHTML).not.toContain(SECRET);
-    unmount();
-  });
-
-  test("flags load after the form: closed until they say ClickHouse is on", () => {
-    // App renders the form before `ipc.appFlags` answers: every flag is off until then.
-    const { rerender } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).not.toContain("clickHouse");
-    rerender(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+  test("clickhouse_visible_without_flag: offered after the other SQL engines, its URLs are taken, whatever the other flags say (#367)", async () => {
+    // Even with every other experimental engine off, and before App has read the flags.
+    const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
     // Offered, not chosen.
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
-    cleanup();
-    // A saved ClickHouse connection opened before the flags arrive: shown as disabled, then usable.
-    const saved = render(<ConnectionForm connection={savedCh} onConnect={vi.fn()} />);
-    expect(screen.getByText(strings.clickHouseForm.flagOff)).toBeInTheDocument();
-    saved.rerender(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
-    expect(screen.queryByText(strings.clickHouseForm.flagOff)).toBeNull();
-    expect(screen.getByLabelText(strings.form.driver)).not.toHaveAttribute("aria-describedby");
+    await importUrl("clickhouse://analyst@ch.example.com:8443/events");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("clickHouse");
+    expect(field("Host")).toHaveValue("ch.example.com");
+    expect(dbPort().value).toBe("8443");
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    // Pasted in Host: read as ClickHouse, the password out of the form's text.
+    expect(paste(field("Host"), `clickhouse://analyst:${SECRET}@ch.example.com/events`)).toBe(false);
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("clickHouse");
+    expect(field("Host")).toHaveValue("ch.example.com");
+    unmount();
   });
 
-  test("a saved ClickHouse connection without the flag: shown, said to be off, never tested, saved or opened", async () => {
+  test("a saved ClickHouse connection is shown and usable at once: no flag, no note, Copy URL without the password", async () => {
     const user = userEvent.setup();
-    const onConnect = vi.fn();
-    render(<ConnectionForm connection={savedCh} onConnect={onConnect} />);
+    render(<ConnectionForm connection={savedCh} onConnect={vi.fn()} />);
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("clickHouse");
     expect(driverOptions()).toContain("clickHouse");
     expect(field("Host")).toHaveValue("ch.example.com");
-    const note = screen.getByText(strings.clickHouseForm.flagOff);
-    expect(note).toHaveAttribute("role", "note");
-    expect(screen.getByLabelText(strings.form.driver)).toHaveAttribute("aria-describedby", note.id);
-    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
-      await user.click(screen.getByRole("button", { name }));
-      expect(screen.getByRole("status")).toHaveTextContent(strings.clickHouseForm.flagOff);
-    }
-    expect(anyCall()).toBe(0);
-    expect(onConnect).not.toHaveBeenCalled();
-    // Copy URL still works: it holds no password, and nothing is sent anywhere.
+    expect(screen.getByLabelText(strings.form.driver)).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("note")).toBeNull();
+    // Copy URL holds no password.
     const writeText = vi.fn().mockResolvedValue(undefined);
     const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -3528,16 +3498,13 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
       if (original) Object.defineProperty(navigator, "clipboard", original);
       else delete (navigator as unknown as Record<string, unknown>).clipboard;
     }
-    // Switched to another engine by the user, it can be saved as that engine; the switch can be undone.
-    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
-    expect(screen.queryByText(strings.clickHouseForm.flagOff)).toBeNull();
-    expect(driverOptions()).toContain("clickHouse");
-    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
-    expect(screen.getByText(strings.clickHouseForm.flagOff)).toBeInTheDocument();
+    // Test reaches the backend.
+    await user.click(screen.getByRole("button", { name: strings.form.test }));
+    await waitFor(() => expect(vi.mocked(ipc.connectionTest)).toHaveBeenCalled());
   });
 
-  test("clickhouse_shown_with_flag: after the other SQL engines; its fields, storages, modes and tile", () => {
-    render(<ConnectionForm connection={null} sqlserver clickhouse redis onConnect={vi.fn()} />);
+  test("clickhouse_shown:  after the other SQL engines; its fields, storages, modes and tile", () => {
+    render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb", "redis"]);
     const option = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].find((o) => o.value === "clickHouse");
     expect(option?.textContent).toBe(strings.driver.clickHouse);
@@ -3652,7 +3619,6 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     render(
       <ConnectionForm
         connection={{ ...savedCh, ssl: { ...savedCh.ssl, mode: "prefer" } }}
-        clickhouse
         onDirtyChange={onDirtyChange}
         onConnect={vi.fn()}
       />,
@@ -3667,14 +3633,14 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     expect(dbPort().value).toBe("8443");
     cleanup();
     // A local one: disable, nothing to warn about.
-    render(<ConnectionForm connection={{ ...savedCh, host: "localhost", ssl: { ...savedCh.ssl, mode: "prefer" } }} clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={{ ...savedCh, host: "localhost", ssl: { ...savedCh.ssl, mode: "prefer" } }} onConnect={vi.fn()} />);
     expect(sslMode()).toBe("disable");
     expect(sslNote()).toBeNull();
   });
 
   test("a prefer carried over from another driver is the ClickHouse default for the host, never plain HTTP (review of #558)", () => {
     const pg: ConnectionConfig = { ...saved, host: "ch.example.com", ssl: { mode: "prefer", caFile: null, certFile: null, keyFile: null } };
-    render(<ConnectionForm connection={pg} clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={pg} onConnect={vi.fn()} />);
     expect(sslMode()).toBe("prefer");
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
     expect([sslMode(), dbPort().value]).toEqual(["verifyFull", "8443"]);
@@ -3751,7 +3717,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
   test("Import from URL… with the flag: the fields to save shown, the password masked in its field only", async () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
-    render(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
     await user.click(within(dialog).getByLabelText(strings.url.label));
@@ -3785,7 +3751,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
 
   test("a ClickHouse URL pasted in Host is an import; one typed there holds Save, Test, Connect and Copy URL", async () => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={savedCh} onConnect={vi.fn()} />);
     // Pasted (on any driver): taken as an import, never inserted.
     expect(paste(field("Host"), `clickhouse://reader:${SECRET}@ch2.example.com:8123/logs?sslmode=disable`)).toBe(false);
     expect(field("Host")).toHaveValue("ch2.example.com");
@@ -3814,7 +3780,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     try {
-      render(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
+      render(<ConnectionForm connection={savedCh} onConnect={vi.fn()} />);
       await user.type(field(strings.form.password), SECRET);
       await user.click(screen.getByRole("button", { name: strings.form.copyUrl }));
       expect(writeText).toHaveBeenCalledWith("clickhouse://analyst@ch.example.com:8443/events?sslmode=verify-full");
@@ -3842,7 +3808,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
 
   test.each(urls)("%s: pasted in Host, then saved: the password goes apart, once", async (kind, url) => {
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
-    const { container } = render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
+    const { container } = render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
     fireEvent.paste(field("Host"), { clipboardData: { getData: (t: string) => (t === "text" ? url : "") } });
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue(kind);
     expect(field("Host")).toHaveValue("db.example.com");
@@ -3859,7 +3825,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
   });
 
   test.each(urls)("%s: Import from URL… keeps no copy of the pasted text", async (_kind, url) => {
-    render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
     await importUrl(url);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(field(strings.form.password).value).toBe(PW);

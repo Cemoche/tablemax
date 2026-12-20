@@ -51,7 +51,7 @@ beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   vi.spyOn(console, "error").mockImplementation(() => {});
   crash.in = null;
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([]);

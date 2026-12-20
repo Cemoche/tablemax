@@ -25,7 +25,7 @@ beforeEach(() => {
   platform.mac = false;
   delete document.documentElement.dataset.theme;
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS, loaded: true, error: null });
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false });
   useWorkspaces.setState({ workspaces: [] });
   vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
   vi.mocked(ipc.appVersion).mockResolvedValue("1.2.3");

@@ -1,8 +1,8 @@
 # TableMax — rules for Claude agents
 
 TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite; MongoDB
-read only) built with Tauri 2, React 19 + TypeScript and Rust. Redis, SQL Server and
-ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
+read only; ClickHouse since step 1) built with Tauri 2, React 19 + TypeScript and Rust. Redis
+and SQL Server are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
 portable to macOS and Windows. Three developers work on it, each with Claude Code agents:
 the work lives in GitHub issues, one issue per branch, worktree and pull request.
 

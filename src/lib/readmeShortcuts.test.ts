@@ -8,7 +8,7 @@ import { formatShortcut } from "./platform";
 // alternate) of the registry, off macOS, and the macOS ones where they differ; only for the
 // actions a default build lists (no experimental flag, no workspace open): an action of a
 // hidden feature is not documented until its feature ships.
-const DEFAULT_BUILD = { sqlserver: false, redis: false, clickhouse: false };
+const DEFAULT_BUILD = { sqlserver: false, redis: false };
 const listed = KEYMAP_ACTIONS.filter((a) => isActionListed(a.id, (cap) => engineOffers(cap, DEFAULT_BUILD, [])));
 const hidden = KEYMAP_ACTIONS.filter((a) => !listed.includes(a));
 const readme = readFileSync("README.md", "utf8");

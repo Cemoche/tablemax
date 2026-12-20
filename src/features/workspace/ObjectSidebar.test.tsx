@@ -1192,7 +1192,7 @@ test("a refused or failed tooltip read says so; a view says what it reads", asyn
 });
 
 test("the statistics tooltip needs no flag: MongoDB is in every build (#76)", async () => {
-  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false });
   vi.mocked(ipc.collectionInfo).mockResolvedValue(collectionInfo());
   const mongo: Workspace = { ...workspace, dialect: null, capabilities: NO_SQL };
   render(<ObjectSidebar workspace={mongo} />);

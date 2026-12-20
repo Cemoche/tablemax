@@ -747,8 +747,7 @@ Developer edition) allows development and tests only.
 ## ClickHouse
 
 TableMax reads ClickHouse (checked on 25.8 LTS) in the grid and runs any statement in the SQL
-tab. **Experimental until the manual check of `docs/notes/clickhouse-01-manual-check.md` is
-done:** start TableMax with `TABLEMAX_EXPERIMENTAL=clickhouse` to see it.
+tab. It is in every build; the manual check is `docs/notes/clickhouse-01-manual-check.md`.
 
 **Connecting.** TableMax speaks ClickHouse's **HTTP interface**: port 8123 (8443 with TLS, the
 port follows the SSL mode while you have not changed it). The native protocol (9000, 9440) is

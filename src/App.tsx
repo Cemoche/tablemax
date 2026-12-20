@@ -401,7 +401,6 @@ function App() {
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
               redis={flags.redis}
-              clickhouse={flags.clickhouse}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}

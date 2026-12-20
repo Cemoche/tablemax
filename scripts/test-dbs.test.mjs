@@ -154,10 +154,10 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     expect(capture(/TABLEMAX_EXPERIMENTAL=(.*)/, out).split(",")).toContain("redis");
   });
 
-  it("switches the experimental ClickHouse flag on; MongoDB is no longer a flag (#76)", () => {
+  it("no longer switches a ClickHouse flag on; MongoDB neither (#76, #367)", () => {
     const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, clickhouseEnv({})).split(",");
     expect(flags).not.toContain("mongodb");
-    expect(flags).toContain("clickhouse");
+    expect(flags).not.toContain("clickhouse");
   });
 });
 

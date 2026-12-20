@@ -910,14 +910,16 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
-  expect(flags.clickhouse).toBe(true);
-  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
+  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":true}');
+  expect(flags.redis).toBe(true);
+  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`), ClickHouse neither
+  // since #367 (`clickhouse_is_not_a_flag`).
   expect(Object.keys(flags)).not.toContain("mongodb");
+  expect(Object.keys(flags)).not.toContain("clickhouse");
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
   // @ts-expect-error the other flags are missing
-  const partial: AppFlags = { clickhouse: false };
-  expect(partial.clickhouse).toBe(false);
+  const partial: AppFlags = { redis: false };
+  expect(partial.redis).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).

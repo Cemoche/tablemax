@@ -190,8 +190,6 @@ test("without grid editing the commit group is off, says why in its tooltip, and
   const commit = vi.fn();
   const discard = vi.fn();
   usePendingChanges.setState({ commit, discard });
-  useFlags.setState({ clickhouse: true });
-  onTestFinished(() => useFlags.setState({ clickhouse: false }));
   setup(ws({ dialect: "clickHouse", kind: "clickHouse", capabilities: { ...clickHouseCapabilities } }));
   // Even a draft already in the store (cannot exist for such a table today) must stay droppable.
   act(() => {

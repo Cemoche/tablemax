@@ -471,9 +471,6 @@ export const strings = {
     nativePort: "TableMax uses the HTTP interface (8123, or 8443 with TLS)",
     /** After the clear-text warning: what HTTP without TLS sends in clear. */
     passwordInClear: "ClickHouse sends the password in a request header: without TLS it crosses the network in clear text.",
-    /** A saved ClickHouse connection opened while the experimental flag is off. */
-    flagOff:
-      "ClickHouse support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=clickhouse to test, save or open this connection.",
     urlPrefer: "ClickHouse has no sslmode prefer (HTTP and HTTPS are separate ports): it was read as disable",
     urlEncoding: "This URL has a malformed %-escape in its user, password, database or parameters",
     urlControl: "A ClickHouse user name, password or database cannot contain control characters (such as %00 or a line break)",

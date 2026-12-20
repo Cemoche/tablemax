@@ -877,7 +877,7 @@ test("a run asked for where no tab can open runs nothing, never the active SQL t
   useWorkspaces.getState().openQueryTab(id, "select 1");
   const active = ws().activeTabId!;
   useChrome.setState({ runRequests: {} });
-  // A ClickHouse workspace without its SQL editor opens no query tab (fail closed).
+  // A workspace whose connection reports no SQL editor opens no query tab (fail closed).
   useWorkspaces.setState((s) => ({
     workspaces: s.workspaces.map((w) => ({ ...w, kind: "clickHouse" as const, capabilities: { ...PG_CAPS, sqlEditor: false } })),
   }));
@@ -1894,42 +1894,33 @@ test("default_schema_clickhouse", () => {
   expect(defaultSchema("clickHouse", [], null)).toBeNull();
 });
 
-test("a ClickHouse workspace offers nothing without the clickhouse flag (restored or not)", async () => {
+test("a ClickHouse workspace offers what it reported, or the dialect's capabilities, without any flag (#367)", async () => {
   useConnections.setState({ items: [cfg({ kind: "clickHouse", port: 8123 })] });
   vi.mocked(ipc.workspaceOpen).mockResolvedValue(
     info({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }),
   );
   await useWorkspaces.getState().openWorkspace("c1");
   const w = useWorkspaces.getState().workspaces[0];
-  const none = Object.values(capabilitiesOf(w)).every((v) => v === false);
-  // Flag off (the store default): every capability off, no query tab opened.
-  useFlags.setState({ clickhouse: false });
-  expect(none).toBe(true);
-  expect(capabilitiesOf(w).sqlEditor).toBe(false);
-  expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined }).sqlEditor).toBe(false);
-  // Identified by its dialect alone (no kind): covered too.
-  expect(capabilitiesOf({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }).sqlEditor).toBe(false);
-  useWorkspaces.getState().openQueryTab(w.id);
-  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
-  // Flag on: the reported capabilities, and a restored workspace falls back to the allowlist.
-  useFlags.setState({ clickhouse: true });
-  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  // The store's default flags are all off: the reported capabilities stand, and a restored
+  // workspace (no report) falls back to the dialect's, identified by its kind or by its dialect.
   expect(capabilitiesOf(w)).toEqual(sqlCapabilities("clickHouse"));
+  expect(capabilitiesOf(w).sqlEditor).toBe(true);
   expect(capabilitiesOf({ dialect: "clickHouse", kind: "clickHouse", capabilities: undefined })).toEqual(
     sqlCapabilities("clickHouse"),
   );
+  expect(capabilitiesOf({ dialect: "clickHouse", capabilities: undefined })).toEqual(sqlCapabilities("clickHouse"));
   useWorkspaces.getState().openQueryTab(w.id);
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });
 
 test("engine_offers: what the engines this build connects to offer, experimental ones by their flag, and open workspaces", () => {
-  const off = { sqlserver: false, redis: false, clickhouse: false };
+  const off = { sqlserver: false, redis: false };
   expect(engineOffers("sqlEditor", off, [])).toBe(true);
   expect(engineOffers("databaseSwitch", off, [])).toBe(true);
   // Off for every engine of this build: nothing offers it, flags or not.
   for (const cap of ["processes", "users", "boards"] as const) {
     expect(engineOffers(cap, off, []), cap).toBe(false);
-    expect(engineOffers(cap, { sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
+    expect(engineOffers(cap, { sqlserver: true, redis: true }, []), cap).toBe(false);
   }
   // MongoDB is in every build (#76); the experimental engines count only with their flag.
   expect(engineOffers("documents", off, [])).toBe(true);

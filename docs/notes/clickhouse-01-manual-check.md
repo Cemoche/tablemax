@@ -1,7 +1,7 @@
 # ClickHouse step 1 — manual check (for a human)
 
 Plan: `docs/superpowers/plans/2026-12-08-tablemax-clickhouse-01.md` (Task 15, #367). The pull
-request that removes the experimental flag stays a draft until this list is done.
+request that removes the experimental flag (the draft one) stays a draft until this list is done.
 
 **Nothing in this file has been checked on a real window yet.** Tick the boxes as you go, note what
 you saw, attach a screenshot where a line says "shot" (the plan asks for screenshots of the three
@@ -14,13 +14,12 @@ window: what is drawn, focus, keys, dialogs. Passwords here are the fake, docume
 
 ```bash
 bash scripts/test-dbs.sh up                             # ClickHouse 25.8 on 127.0.0.1:18123 (HTTP) and 18443 (HTTPS), the test sshd on 2222
-TABLEMAX_EXPERIMENTAL=clickhouse pnpm tauri dev         # once, then close the window (creates app.db)
+pnpm tauri dev                                          # once, then close the window (creates app.db)
 pnpm demo:db                                            # seeds the database tablemax_demo and adds "Demo · ClickHouse"
-TABLEMAX_EXPERIMENTAL=clickhouse pnpm tauri dev
+pnpm tauri dev
 ```
 
-(After the flag is removed in the second pull request, run the same without
-`TABLEMAX_EXPERIMENTAL`.) Check the seed first:
+(This branch has no experimental flag: ClickHouse is in every build.) Check the seed first:
 
 ```bash
 docker exec tablemax-test-clickhouse25-1 clickhouse-client --user tablemax --password tablemax --query \
@@ -44,8 +43,9 @@ right) and `reader` (`readonly = 1`, `SELECT` on `tablemax_test` only); TLS cert
 
 | | Step | Expected | Automated |
 |---|---|---|---|
-| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL`, `Ctrl+N`, open the driver list | ClickHouse is not listed (before the flag removal only); a saved ClickHouse connection says it is switched off and cannot be saved, tested or opened | `ConnectionForm.test.tsx`, `flags.rs` tests |
-| [ ] | Start with `TABLEMAX_EXPERIMENTAL=clickhouse` | ClickHouse is listed with its own tile; the form shows Host, Port (`8123`), User (placeholder `default`), Password, Database (placeholder "The user's default database"), SSL mode, Over SSH | ConnectionForm tests |
+| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL` (check with `env \| grep TABLEMAX_`), `Ctrl+N`, open the driver list | ClickHouse is listed after SQLite (and SQL Server), before MongoDB; a saved ClickHouse connection opens with no note about a flag | `clickhouse_visible_without_flag` (App, ConnectionForm), `clickhouse_connects_without_flag` (Rust) |
+| [ ] | Start with `TABLEMAX_EXPERIMENTAL=clickhouse` anyway | Nothing changes: the name is unknown and ignored | `clickhouse_is_not_a_flag` |
+| [ ] | Choose ClickHouse | It has its own tile; the form shows Host, Port (`8123`), User (placeholder `default`), Password, Database (placeholder "The user's default database"), SSL mode, Over SSH | ConnectionForm tests |
 | [ ] | Change SSL mode to Require, Verify CA, Verify-full, back to Disable | Port follows: `8443` with TLS, `8123` without; a port you typed yourself is not touched | `withClickHousePort` tests |
 | [ ] | Type port `9000`, then `9440` | A line says TableMax uses the HTTP interface (8123, or 8443 with TLS) | `ConnectionForm.test.tsx` |
 | [ ] | Mode Disable on a remote host name | A clear-text warning that also says the password travels in a request header | `SslSection` tests |
@@ -233,4 +233,4 @@ Create something to read as `tablemax`: `docker exec tablemax-test-clickhouse25-
 | [ ] | `docker exec ... --query "select user, query from system.query_log where query like '%tablemax%' limit 5"` | The statements are named by their `query_id` (`tablemax-<uuid>`); no password appears in any text | `clickhouse_http.rs` |
 | [ ] | `pnpm build:app`, then the installed app | Connects and runs `select 1` (the rustls, HTTP and SSH paths work in the packaged build) | release smoke tests |
 
-112 checks in the tables, plus the seed check. Tick them all, then mark the second pull request ready.
+113 checks in the tables, plus the seed check. Tick them all, then mark the second pull request ready.

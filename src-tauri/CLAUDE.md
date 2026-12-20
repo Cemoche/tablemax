@@ -10,8 +10,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `AnySession` of one family, and `capabilities(kind)` (`Capabilities`) tells the frontend
   what to offer (MongoDB: `documents` only, every write and SQL capability off). A SQL entry
   point of the manager reaches a session through `.sql()` and refuses the other families
-  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server, ClickHouse), each
-  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
+  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server), each
+  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76, nor ClickHouse
+  since #367 (no `AppFlags.clickhouse`, no flag check in `connect_with` or `check_config`;
+  `TABLEMAX_EXPERIMENTAL=clickhouse` is an unknown name, ignored).
   `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite; `sqlite/structure.rs`: its
