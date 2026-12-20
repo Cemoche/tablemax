@@ -18,7 +18,7 @@ import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { setsOf } from "../editor/resultExport";
 import { showSidebarSegment } from "../../stores/sidebar";
-import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { exportSupported, importSupported, resultExportSupported } from "../transfer/exportSupport";
 import { useTransfers } from "../../stores/transfers";
 import { canGo, goBack, goForward } from "../workspace/navigation";
 import { tabsByMru } from "../workspace/tabInfo";
@@ -255,7 +255,7 @@ export const ACTIONS: Action[] = [
     when: (c) => {
       const q = connected(c) ? queryTab(c) : null;
       if (q === null || c.workspace === null) return false;
-      if (!exportSupported(c.workspace.dialect) || capabilitiesOf(c.workspace).documents) return false;
+      if (!resultExportSupported(c.workspace.dialect) || capabilitiesOf(c.workspace).documents) return false;
       const run = useQueryRuns.getState().runs[q.id];
       return !!run && !run.running && run.results.some((r) => setsOf(r.outcome).length === 1);
     },
