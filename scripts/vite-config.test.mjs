@@ -4,12 +4,24 @@ import { describe, expect, it } from "vitest";
 import viteConfig from "../vite.config.ts";
 
 // #95: parallel worktrees live inside the repository; their builds must not reload the dev server.
+// #608: only those nested in the checkout the server runs from (`scripts/vite-watch.test.mjs`).
 describe("vite.config.ts dev server watch", () => {
   const config = viteConfig({ command: "serve", mode: "development" });
-  const ignored = config.server?.watch?.ignored;
+  const ignored = /** @type {unknown[]} */ (config.server?.watch?.ignored ?? []);
+  const root = join(import.meta.dirname, "..");
+  const nested = /** @type {(file: string) => boolean} */ (ignored.find((m) => typeof m === "function"));
 
-  it.each(["**/src-tauri/**", "**/.worktrees/**", "**/.claude/worktrees/**"])("ignores %s", (glob) => {
-    expect(ignored).toContain(glob);
+  it("ignores **/src-tauri/**", () => {
+    expect(ignored).toContain("**/src-tauri/**");
+  });
+
+  it.each([[".worktrees", "issue-1"], [".claude", "worktrees", "x"]])("ignores %s/… under its own checkout", (...dirs) => {
+    expect(nested(join(root, ...dirs, "dist", "index.html"))).toBe(true);
+  });
+
+  it("watches its own files, wherever the checkout lives", () => {
+    expect(nested(join(root, "src", "App.tsx"))).toBe(false);
+    expect(ignored.some((m) => typeof m === "string" && m.includes("worktrees"))).toBe(false);
   });
 });
 

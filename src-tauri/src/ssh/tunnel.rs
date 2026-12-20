@@ -122,7 +122,7 @@ pub struct HostKeyPolicy {
 }
 
 fn auth_err(message: &str) -> AppError {
-    AppError::new(ErrorKind::Auth, message)
+    AppError::new(ErrorKind::Auth, message).from_ssh()
 }
 
 fn ssh_err(target: &SshTarget, e: impl std::fmt::Display) -> AppError {

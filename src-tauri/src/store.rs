@@ -79,13 +79,13 @@ impl SshSettings {
         }
     }
 
-    /// Auth message for a missing secret of this auth method.
+    /// Auth message for a missing secret of this auth method, marked as SSH's (#608).
     pub fn secret_required(&self) -> AppError {
         let what = match self.auth {
             SshAuth::Key => "ssh passphrase required",
             SshAuth::Password | SshAuth::Agent => "ssh password required",
         };
-        AppError::new(ErrorKind::Auth, what)
+        AppError::new(ErrorKind::Auth, what).from_ssh()
     }
 }
 

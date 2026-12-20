@@ -205,8 +205,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   import fails or is cancelled; a taken name is refused before anything). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
-- `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
-  cancellation, secret resolution; document reads (`documents_*`) on the browse
+- `manager.rs` — `SessionManager`: open workspaces (an open in flight is stopped by
+  `cancel_open`, the Connect's Cancel: tunnel and connection closed, `Cancelled`, #608),
+  dedicated SQL sessions, batches, cancellation, secret resolution; document reads (`documents_*`) on the browse
   connection, cancelled per collection by `documents_cancel` (same contract as `cancel`). `manager/board_sessions.rs`:
   metrics board sessions (registered with the SQL sessions, marked: `sql_entry` refuses
   them, so only `board_query`, `cancel` and `close_sql_session` reach one; SQLite opened
@@ -478,8 +479,13 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
   `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
   `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
-  `ConfirmationRequired`, `CertificateUntrusted`, `TlsUnavailable`. Pick the kind the
+  `ConfirmationRequired`, `CertificateUntrusted`, `TlsUnavailable`, `AuthUnsupported` (a
+  login method TableMax does not answer: no password prompt can help, #608). Pick the kind the
   frontend should branch on; a new kind also goes into `ErrorKind` in `src/lib/types.ts`.
+- `ssh` (serialized `"ssh": true` only when set): the error comes from the SSH side, set by
+  TableMax (`AppError::from_ssh`; `manager::open_tunnel` marks everything opening a tunnel
+  returns), never read from a text a database server could send (#608). The frontend asks
+  for an SSH secret only on marked errors.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits
   (`changes_apply`) go through the same guard, every change counting as a write, before

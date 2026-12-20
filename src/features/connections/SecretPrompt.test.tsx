@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { strings } from "../../lib/strings";
 import { SecretPrompt } from "./SecretPrompt";
 import { expectModalFocus } from "../../test/modalFocus";
 
@@ -67,4 +68,18 @@ test("a server's refusal is shown cut to 300 characters, without direction contr
   expect([...line.textContent!]).toHaveLength(300);
   expect(line.textContent!.endsWith("…")).toBe(true);
   expect(line.textContent).not.toContain("‮");
+});
+
+test("No password, when offered, is its own choice; it is not there otherwise (#608)", async () => {
+  const user = userEvent.setup();
+  const onNoPassword = vi.fn();
+  const onSubmit = vi.fn();
+  const { rerender } = render(
+    <SecretPrompt kind="password" connectionName="Prod" onSubmit={onSubmit} onCancel={vi.fn()} onNoPassword={onNoPassword} />,
+  );
+  await user.click(screen.getByRole("button", { name: strings.secretPrompt.noPassword }));
+  expect(onNoPassword).toHaveBeenCalledTimes(1);
+  expect(onSubmit).not.toHaveBeenCalled();
+  rerender(<SecretPrompt kind="password" connectionName="Prod" onSubmit={onSubmit} onCancel={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: strings.secretPrompt.noPassword })).toBeNull();
 });

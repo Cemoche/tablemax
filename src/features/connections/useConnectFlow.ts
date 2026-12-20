@@ -28,7 +28,11 @@ export type SecretPromptKind = "password" | "sshPassword" | "sshPassphrase";
 export type TlsProblem = "certificate" | "unavailable";
 
 export type FlowPrompt =
-  | { kind: SecretPromptKind; error: string | null }
+  /**
+   * `noPassword`: the prompt offers "No password" (#608), set only for the DB password asked
+   * with none given, when the flow has a `noPassword` handler.
+   */
+  | { kind: SecretPromptKind; error: string | null; noPassword?: true }
   | { kind: "hostKey"; fingerprint: string; host: string }
   /** `message`: the backend's fixed text of why. */
   | { kind: "tls"; problem: TlsProblem; message: string };
@@ -65,6 +69,14 @@ export interface TlsHandlers<C> {
   canLower?: (mode: SslMode, context: C) => boolean;
   /** "Provide the CA certificate": the flow ends, the caller shows where the CA file goes. */
   provideCa?: (context: C) => void;
+  /**
+   * "No password" in the password prompt (#608), for an account that has none: puts the None
+   * password mode on the connection (saved where the connection is) and returns the context
+   * to connect again with, without a password. Offered only when the backend asks for the
+   * DB password and none was given (never after a refusal: the server wants one). A rejection
+   * is handled like the connect's own. Without it, the choice is not offered.
+   */
+  noPassword?: (secrets: FlowSecrets, context: C) => Promise<C>;
 }
 
 /** What a flow knows about the SSH side of the connection it runs for. */
@@ -170,6 +182,9 @@ function answered(secrets: FlowSecrets, prompt: FlowPrompt, value: string): Flow
 
 /** What a flow's wait resolves with once `abort` (or a newer `start`) ended it. */
 const ABORTED = Symbol("aborted");
+/** The password prompt's "No password" answer (#608). */
+const NO_PASSWORD = Symbol("noPassword");
+type Answer = string | null | typeof NO_PASSWORD;
 
 /**
  * Runs `run` and, on each recognised error (`promptFor`), shows the matching prompt, keeps
@@ -185,6 +200,9 @@ const ABORTED = Symbol("aborted");
  * certificate" ends it through `tls.provideCa`; the lowering button lowers the mode through
  * `lowerSsl`, then runs once more. Only that choice lowers it, and only once per flow: a TLS
  * refusal after it is reported.
+ *
+ * With `tls.noPassword`, a password asked with none given offers "No password" too (#608):
+ * the handler puts the None mode on the connection, then the flow runs again without one.
  *
  * `after`: an error an attempt made outside the flow already met (a reconnect, #597): the
  * flow starts at its prompt instead of trying again with the same secrets first (a stored
@@ -218,14 +236,14 @@ export function useConnectFlow<C, T>(
   const tlsRef = useRef(tls);
   useSyncRef(tlsRef, tls);
   /** Resolves the prompt on screen with its answer, or null for Cancel. */
-  const answerRef = useRef<((value: string | null) => void) | null>(null);
+  const answerRef = useRef<((value: Answer) => void) | null>(null);
   /** Generation of the current flow; older flows are superseded. */
   const genRef = useRef(0);
   /** Ends the current flow's wait for its run at once (a newer start, abort, unmount). */
   const abortRef = useRef<() => void>(() => {});
 
   /** Closes the prompt and hands its answer (null = Cancel) to the waiting flow. */
-  const settle = useCallback((value: string | null) => {
+  const settle = useCallback((value: Answer) => {
     const answer = answerRef.current;
     answerRef.current = null;
     setActive(null);
@@ -257,8 +275,10 @@ export function useConnectFlow<C, T>(
       /** The mode chosen in the TLS prompt, until the lowering went through. */
       let lowering: SslMode | null = null;
       let lowered = false;
+      /** "No password" was chosen, until the handler applied it (#608). */
+      let skipping = false;
       const ask = (prompt: FlowPrompt) =>
-        new Promise<string | null>((resolve) => {
+        new Promise<Answer>((resolve) => {
           answerRef.current = resolve;
           const afterLowering = lowered || lowering !== null;
           setActive({ prompt, context, key: ++askedRef.current, afterLowering });
@@ -280,6 +300,14 @@ export function useConnectFlow<C, T>(
               lowering = null;
               lowered = true;
             }
+            const noPassword = tlsRef.current.noPassword;
+            if (skipping && noPassword) {
+              const next = await Promise.race([noPassword(secrets, context), aborted]);
+              if (next === ABORTED || !current()) return undefined;
+              context = next;
+              skipping = false;
+              secrets = { ...secrets, password: null };
+            }
             result = await Promise.race([runRef.current(secrets, context), aborted]);
           } catch (e) {
             if (!current()) return undefined;
@@ -292,13 +320,20 @@ export function useConnectFlow<C, T>(
               lowering === null &&
               tlsRef.current.lowerSsl !== undefined &&
               (tlsRef.current.canLower?.(mode, context) ?? false);
-            const next = promptFor(err, secrets, tgt, lowerable);
+            let next = promptFor(err, secrets, tgt, lowerable);
             if (!next) throw e;
+            if (next.kind === "password" && isPasswordRequired(err) && secrets.password === null && tlsRef.current.noPassword) {
+              next = { ...next, noPassword: true };
+            }
             const value = await ask(next);
             if (!current()) return undefined;
             if (value === null) {
               if (isDbLoginRefused(err) || isSshAuthFailed(err)) throw e;
               return undefined;
+            }
+            if (value === NO_PASSWORD) {
+              skipping = true;
+              continue;
             }
             if (next.kind === "tls") {
               if (value !== "lower") {
@@ -328,6 +363,8 @@ export function useConnectFlow<C, T>(
   /** The TLS prompt's choices other than Cancel: lower the mode, or provide the CA file. */
   const chooseTls = useCallback((choice: "lower" | "ca") => settle(choice), [settle]);
   const cancel = useCallback(() => settle(null), [settle]);
+  /** The password prompt's "No password" (#608): the flow's `noPassword` handler applies it. */
+  const skipPassword = useCallback(() => settle(NO_PASSWORD), [settle]);
   /** Ends the running flow, prompt included: it resolves undefined at once. */
   const abort = useCallback(() => {
     genRef.current++;
@@ -347,7 +384,8 @@ export function useConnectFlow<C, T>(
 
   /**
    * `submit` answers a secret prompt, `trust` accepts the host-key prompt's fingerprint,
-   * `chooseTls` answers the TLS prompt, `abort` ends the flow.
+   * `chooseTls` answers the TLS prompt, `skipPassword` the password prompt's "No password",
+   * `abort` ends the flow.
    */
   return {
     start,
@@ -365,6 +403,7 @@ export function useConnectFlow<C, T>(
     trust,
     chooseTls,
     cancel,
+    skipPassword,
     abort,
   };
 }
