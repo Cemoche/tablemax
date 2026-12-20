@@ -189,12 +189,14 @@ impl PartPaths {
         lock(&self.parts).iter().map(|(p, _)| p.clone()).collect()
     }
 
-    /// At exit: every part file is removed, then its record.
+    /// At exit: every part file is removed, then its record. A part that cannot be removed
+    /// now (Windows: still held open without delete sharing) keeps its record, so the next
+    /// start removes it if it is still there.
     fn remove_all(&self) {
         let all = std::mem::take(&mut *lock(&self.parts));
         for (part, record) in all {
-            let _ = std::fs::remove_file(part);
-            if let Some(record) = record {
+            let gone = std::fs::remove_file(&part).is_ok() || std::fs::symlink_metadata(&part).is_err();
+            if let Some(record) = record.filter(|_| gone) {
                 PartLedger::forget(&record);
             }
         }

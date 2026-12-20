@@ -405,13 +405,23 @@ mod tests {
         sink.commit().await.unwrap();
         assert!(records(&l).is_empty());
 
-        // An exit removes the part and its record.
+        // An exit removes the part and its record (Windows: a part still held open cannot be
+        // removed then; its record stays for the next start, and its drop removes it).
         let left = PartFile::reserve(&tmp.path().join("e.dump"), &job).unwrap();
         let path = left.path().to_path_buf();
         t.shutdown();
-        assert!(!path.exists());
-        assert!(records(&l).is_empty());
+        if cfg!(windows) {
+            assert!(path.exists());
+            assert_eq!(records(&l).len(), 1);
+        } else {
+            assert!(!path.exists());
+            assert!(records(&l).is_empty());
+        }
         drop(left);
+        assert!(!path.exists());
+        // A record whose part is already gone is dropped by the next sweep.
+        l.sweep(&|_| false);
+        assert!(records(&l).is_empty());
 
         // A crash: nothing runs the drop or the exit.
         let t = Transfers::new();
