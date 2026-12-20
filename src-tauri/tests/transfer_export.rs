@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
+use common::{clickhouse_urls, mysql_urls, params_from_url, pg_urls, ssl, unique_schema};
+use tablemax_lib::driver::clickhouse::session::ClickHouseSession;
 use mysql_async::prelude::Queryable;
 use tablemax_lib::driver::dml::RowKey;
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{Filter, FilterCombine, FilterOp, Statement};
 use tablemax_lib::driver::sqlite::connect_sqlite;
-use tablemax_lib::driver::tls::SslConfig;
+use tablemax_lib::driver::tls::{SslConfig, SslMode};
 use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, ResultSet, Session, SortDir,
 };
@@ -62,6 +63,9 @@ impl Drop for Cleanup {
             rt.block_on(async {
                 let s = match params.kind {
                     DriverKind::Postgres => connect_postgres(&params).await,
+                    DriverKind::ClickHouse => ClickHouseSession::connect(&params)
+                        .await
+                        .map(|s| Arc::new(s) as Arc<dyn Session>),
                     _ => connect_mysql(&params).await,
                 };
                 if let Ok(s) = s {
@@ -137,13 +141,21 @@ async fn open(mgr: &SessionManager, cfg: ConnectionConfig, password: Option<Stri
 }
 
 async fn server_fixture(url: &str, kind: DriverKind) -> Fx {
-    let params = params_from_url(url, kind);
+    let mut params = params_from_url(url, kind);
+    if kind == DriverKind::ClickHouse {
+        params.ssl = ssl(SslMode::Disable, None);
+    }
     let schema = unique_schema();
     let (raw, create, drop) = match kind {
         DriverKind::Postgres => (
             connect_postgres(&params).await.unwrap(),
             format!("CREATE SCHEMA \"{schema}\""),
             format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
+        ),
+        DriverKind::ClickHouse => (
+            Arc::new(ClickHouseSession::connect(&params).await.unwrap()) as Arc<dyn Session>,
+            format!("CREATE DATABASE `{schema}`"),
+            format!("DROP DATABASE IF EXISTS `{schema}` SYNC"),
         ),
         _ => (
             connect_mysql(&params).await.unwrap(),
@@ -154,7 +166,9 @@ async fn server_fixture(url: &str, kind: DriverKind) -> Fx {
     raw.execute(&create).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mgr = manager(&dir);
-    let ws = open(&mgr, config(kind, Some(&params), None), params.password.clone()).await;
+    let mut cfg = config(kind, Some(&params), None);
+    cfg.ssl = params.ssl.clone();
+    let ws = open(&mgr, cfg, params.password.clone()).await;
     Fx {
         kind,
         mgr,
@@ -314,6 +328,17 @@ impl Fx {
                      SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n + 1 AS x \
                      FROM {digits} a, {digits} b, {digits} c, {digits} d, {digits} e) s \
                      WHERE x <= {BIG_ROWS}"
+                ))
+                .await;
+            }
+            DriverKind::ClickHouse => {
+                self.run(&format!(
+                    "CREATE TABLE {big} (id UInt32, label String) ENGINE = MergeTree ORDER BY id"
+                ))
+                .await;
+                self.run(&format!(
+                    "INSERT INTO {big} SELECT number + 1, concat('row ', toString(number + 1)) \
+                     FROM numbers({BIG_ROWS})"
                 ))
                 .await;
             }
@@ -483,6 +508,83 @@ async fn export_table_csv_streams_all_rows() {
             assert_eq!(*total_bytes, None, "{k:?}");
             last_rows = *rows;
         }
+    }
+}
+
+/// ClickHouse (#366): a table to CSV through the export job (its own connection, no
+/// transaction), every row past the SQL tab's cap; a filtered, sorted page; a SQL file whose
+/// `INSERT`s name the table as its `SHOW CREATE` does.
+#[tokio::test]
+async fn clickhouse_exports_a_table() {
+    for url in clickhouse_urls() {
+        let fx = server_fixture(&url, DriverKind::ClickHouse).await;
+        fx.seed_big().await;
+        let csv = ExportFormat::Csv {
+            delimiter: ',',
+            header: true,
+            null_text: String::new(),
+            line_break: LineBreak::Lf,
+            bom: false,
+        };
+        let text = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("big", &[]),
+                    format: csv.clone(),
+                },
+                "big.csv",
+            )
+            .await;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), BIG_ROWS + 1);
+        assert_eq!(lines[0], "id,label");
+        for (i, line) in lines[1..].iter().enumerate() {
+            assert_eq!(*line, format!("{0},row {0}", i + 1));
+        }
+        assert_eq!(names_in(fx.out.path()), vec!["big.csv"]);
+
+        let page = fx
+            .export_text(
+                ExportRequest {
+                    source: ExportSource::Page {
+                        request: PageRequest {
+                            object: fx.obj("big"),
+                            limit: 3,
+                            offset: 1,
+                            sort: Some(("id".into(), SortDir::Desc)),
+                            filters: vec![Filter {
+                                column: Some("id".into()),
+                                op: FilterOp::Lt,
+                                values: vec!["100".into()],
+                            }],
+                            combine: FilterCombine::And,
+                        },
+                        columns: s(&["label"]),
+                    },
+                    format: csv,
+                },
+                "page.csv",
+            )
+            .await;
+        assert_eq!(page, "label\nrow 98\nrow 97\nrow 96\n");
+
+        let sql = fx
+            .export_text(
+                ExportRequest {
+                    source: fx.table("big", &[]),
+                    format: ExportFormat::Sql {
+                        table: None,
+                        rows_per_statement: 1000,
+                        drop_table: false,
+                        create_table: false,
+                    },
+                },
+                "big.sql",
+            )
+            .await;
+        let target = fx.q("big");
+        assert!(sql.contains(&format!("INSERT INTO {target} ")), "{:.300}", sql);
+        assert_eq!(sql.matches("INSERT INTO").count(), BIG_ROWS.div_ceil(1000));
     }
 }
 

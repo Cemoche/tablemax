@@ -105,6 +105,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   budget goes alone); reads only, cancellable, and a reader that goes away (channel or
   budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
   export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
+  ClickHouse (#366): its own HTTP request and `query_id`, `readonly = 2` (nothing at level
+  1), decoded `Fidelity::Whole` without cap; a reader gone drops the response and kills
+  the query. Its export opens no transaction (each request is its own); a SQL tab's
+  result is not exported there yet.
   `bulk.rs` + `Session::insert_batches` (file imports, `transfer/import.rs`): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name

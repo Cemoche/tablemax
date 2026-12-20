@@ -24,7 +24,9 @@ const which = (name) => execFileSync("bash", ["-c", `command -v ${name}`], { enc
 function pathWith(name, stackDir) {
   const bin = join(tmp, `bin-${name}`);
   mkdirSync(bin, { recursive: true });
-  for (const tool of ["bash", "git", "head", "dirname"]) symlinkSync(which(tool), join(bin, tool));
+  for (const tool of ["bash", "git", "head", "dirname", "cat", "cut", "sha256sum"]) {
+    symlinkSync(which(tool), join(bin, tool));
+  }
   if (stackDir !== undefined) {
     const script = stackDir
       ? `#!/bin/bash\\ncase "$1" in ps) echo abc123;; inspect) echo '${stackDir}';; esac\\n`
@@ -67,6 +69,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
   const noStack = pathWith("nostack", "");
   mkdirSync(join(main, "scripts"), { recursive: true });
   cpSync(join(import.meta.dirname, "test-dbs.sh"), join(main, "scripts/test-dbs.sh"));
+  cpSync(join(import.meta.dirname, "test-tools.sh"), join(main, "scripts/test-tools.sh"));
   writeFileSync(join(main, "README"), "x");
   git(main, "init", "-q", "-b", "main");
   git(main, "add", "-A");
@@ -95,6 +98,19 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
   it("in a worktree that generated its own, keeps its own when no stack runs", () => {
     mkdirSync(join(worktree, ".test-secrets"), { recursive: true });
     expect(dirs(env(worktree, noDocker))).toEqual(secretsOf(worktree));
+  });
+
+  // #977: the tools folder is the pinned list's own folder inside TABLEMAX_TEST_TOOLS_DIR.
+  it("prints the tools folder of the pinned list, inside the tools base folder", () => {
+    const base = join(tmp, "tools-base-env");
+    const out = execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...process.env, TABLEMAX_TEST_TOOLS_DIR: base, PATH: noDocker },
+    });
+    expect(capture(/^export TABLEMAX_TEST_TOOLS_DIR=(.*)$/m, out)).toMatch(
+      new RegExp(`^${base}/[0-9a-f]{12}$`),
+    );
   });
 
   // ClickHouse: two URLs over HTTP (owner and read-only user) and the HTTPS host port.
@@ -221,7 +237,10 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   writeFileSync(join(root, "scripts/test-secrets.sh"), "exit 0\n"); // no openssl, no keys
   // No download either: the stub records that `up` ran the tools step.
   const toolsLog = join(tmp, "mssql-tools.log");
-  writeFileSync(join(root, "scripts/test-tools.sh"), `echo ran >> '${toolsLog}'\n`);
+  writeFileSync(
+    join(root, "scripts/test-tools.sh"),
+    `[ "$1" = --print-dir ] && { echo /cache/tablemax/test-tools/0123456789ab; exit 0; }\necho ran >> '${toolsLog}'\n`,
+  );
   mkdirSync(bin, { recursive: true });
   for (const tool of ["bash", "git", "head", "dirname"]) symlinkSync(which(tool), join(bin, tool));
   writeFileSync(join(bin, "docker"), `#!/bin/bash\necho "$*" >> '${log}'\n`);
@@ -249,7 +268,8 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
     writeFileSync(toolsLog, "");
     run("up");
     expect(readFileSync(toolsLog, "utf8")).toBe("ran\n");
-    expect(run("env").out).toMatch(/^export TABLEMAX_TEST_TOOLS_DIR=\S+\/tablemax\/test-tools$/m);
+    expect(run("env").out).toMatch(/^export TABLEMAX_TEST_TOOLS_DIR=\/cache\/tablemax\/test-tools\/0123456789ab$/m);
+    expect(readFileSync(toolsLog, "utf8")).toBe("ran\n"); // `env` installs nothing
   });
 
   it("env prints no SQL Server URL unless it was asked for", () => {
@@ -316,5 +336,57 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
         "compose -p tablemax-test -f docker-compose.test.yml --profile sqlserver down -v",
       ]);
     }
+  });
+});
+
+// #977: a changed list of pinned packages gets a folder of its own inside the base folder, so an
+// existing base (an install of another list, or of the first layout, files directly in it)
+// picks it up without a manual step, and checkouts on the old list keep theirs. No download.
+describe.skipIf(onWindows)("scripts/test-tools.sh folders", () => {
+  if (onWindows) return;
+  const script = join(import.meta.dirname, "test-tools.sh");
+  const bin = join(tmp, "bin-tools");
+  mkdirSync(bin, { recursive: true });
+  for (const tool of ["bash", "cat", "cut", "dirname", "sha256sum", "uname"]) symlinkSync(which(tool), join(bin, tool));
+  // Any download or unpack fails loudly: these tests must not reach them.
+  for (const tool of ["curl", "dpkg-deb", "ldd"]) {
+    writeFileSync(join(bin, tool), `#!/bin/bash\necho "${tool} called" >&2\nexit 99\n`);
+    chmodSync(join(bin, tool), 0o755);
+  }
+  const tools = (/** @type {string} */ base, /** @type {string[]} */ ...args) =>
+    spawnSync(which("bash"), [script, ...args], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...process.env, TABLEMAX_TEST_TOOLS_DIR: base, PATH: bin },
+    });
+  const fingerprint = tools(join(tmp, "unused"), "--fingerprint").stdout.trim();
+
+  it("puts the list in a folder named by its fingerprint", () => {
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    const base = join(tmp, "tools-fresh");
+    expect(tools(base, "--print-dir").stdout).toBe(`${join(base, fingerprint.slice(0, 12))}\n`);
+  });
+
+  it("leaves an install of another list in the base folder alone and installs beside it", () => {
+    const base = join(tmp, "tools-old-layout");
+    mkdirSync(join(base, "mariadb1011/bin"), { recursive: true });
+    writeFileSync(join(base, ".installed"), "fingerprint of the first layout\n");
+    const dir = join(base, fingerprint.slice(0, 12));
+    expect(tools(base, "--print-dir").stdout).toBe(`${dir}\n`);
+    // This list already installed there: nothing to download, the old install is not in the way.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".installed"), `${fingerprint}\n`);
+    const run = tools(base);
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(readFileSync(join(base, ".installed"), "utf8")).toBe("fingerprint of the first layout\n");
+  });
+
+  it("uses a finished install of this list as is (the folder `env` printed)", () => {
+    const dir = join(tmp, "tools-printed", fingerprint.slice(0, 12));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".installed"), `${fingerprint}\n`);
+    expect(tools(dir, "--print-dir").stdout).toBe(`${dir}\n`);
+    expect(tools(dir).status).toBe(0);
   });
 });

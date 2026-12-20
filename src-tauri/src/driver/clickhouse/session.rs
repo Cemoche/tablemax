@@ -68,6 +68,22 @@
 //! The query of a `readonly = 1` user without the right to read `system.processes` is not
 //! stopped by a cancel (see above): the tab waits for it the same way.
 //!
+//! # File exports (`stream_rows`, Task 14)
+//!
+//! One request of its own, like TableMax's (`Internal`: `readonly=2` and no direct read of a
+//! stream engine at levels 0 and 2, nothing at level 1), with its own `query_id`, registered
+//! for the session's cancel. Refused before anything is sent: a statement the classifier
+//! does not call a read (`refuse_unless_read`: a write, several statements) and one that
+//! names its own output (`clickhouse_output` → `Own`). The body is decoded as it arrives
+//! ([`Fidelity::Whole`]: every byte of text, JSON and bytes, a value up to
+//! `tsv::MAX_ROW_BYTES`), with no row cap and no result byte cap: rows leave in
+//! `RowBuffer` batches through the `RowSender`, which waits for room in the reader's
+//! channel and byte budget, so the socket is read only as fast as the file is written and
+//! the server waits. A cancel ends that wait too. A reader that goes away: the response is
+//! dropped (its connection closed) and the query killed like a cancel's, bounded by
+//! `CLOSE_KILL_LIMIT`; the session stays usable. An error in the body after rows were sent
+//! is still the stream's error (the export abandons its file).
+//!
 //! Grid edits (`apply`) are always `Invalid`: ClickHouse is read only in the grid.
 //! `table_info` / `table_ddl` / `table_identity` (Task 8) read the `system.*` tables and
 //! `SHOW CREATE` (`meta.rs`).
@@ -95,7 +111,8 @@ use crate::driver::tls::{self, TlsState};
 use crate::driver::dml::ApplyOutcome;
 use crate::driver::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
-    RowCount, Session, SessionBase, StatementOutcome,
+    RowBatch, RowBuffer, RowCount, RowSender, Session, SessionBase, StatementOutcome,
+    refuse_unless_read, stream_cancelled,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{CONNECT_TIMEOUT, Route};
@@ -485,6 +502,24 @@ async fn abort_and_kill(
     first_err.map_or(Ok(()), Err)
 }
 
+/// Sends a batch of `stream_rows` once the reader's channel and byte budget have room; a
+/// cancel ends the wait (the transport's own waits see the abort themselves). `gone` once
+/// the reader left.
+async fn send_batch(
+    out: &RowSender,
+    signal: &AbortSignal,
+    batch: RowBatch,
+    gone: &mut bool,
+) -> AppResult<()> {
+    tokio::select! {
+        sent = out.send(batch) => sent.map_err(|_| {
+            *gone = true;
+            stream_cancelled()
+        }),
+        _ = signal.aborted() => Err(stream_cancelled()),
+    }
+}
+
 /// The canceller of a whole session: every request running when it is called.
 struct SessionCanceller {
     client: HttpClient,
@@ -791,6 +826,99 @@ impl ClickHouseSession {
             .map_err(|e| self.client.redact_password(e))
     }
 
+    /// `Session::stream_rows` (see the module docs): the request, then its body streamed.
+    async fn stream(&self, stmt: &Statement, out: &RowSender) -> AppResult<u64> {
+        refuse_unless_read(Dialect::ClickHouse, &stmt.sql)?;
+        // The rows are decoded from the format written after the statement: one that
+        // names its own output (`FORMAT`, `EXPLAIN AST`) cannot be read.
+        let OutputClause::Append { at } = clickhouse_output(&stmt.sql) else {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "a query with its own FORMAT clause cannot be exported",
+            ));
+        };
+        self.live()?;
+        let query_id = new_query_id();
+        let (handle, signal) = abort_pair();
+        let _registered = self.running.register(query_id.clone(), handle.clone());
+        let req = ChRequest {
+            sql: with_format(&stmt.sql[..at]),
+            params: stmt.params.clone(),
+            settings: settings_for(RequestKind::Internal, self.server_readonly),
+            query_id: query_id.clone(),
+            database: self.database.clone(),
+            session: None,
+            retry_safe: true,
+        };
+        let mut gone = false;
+        let out = self.stream_body(&req, &signal, out, &mut gone).await;
+        if gone {
+            // The reader went away: the response is dropped (its connection closed), and the
+            // server is told to stop the query, which a `readonly = 1` user's read would not
+            // do on its own. Bounded, best effort: the export has ended either way.
+            let target = vec![(query_id, handle)];
+            let _ = tokio::time::timeout(
+                CLOSE_KILL_LIMIT,
+                abort_and_kill(&self.client, self.server_readonly, target),
+            )
+            .await;
+        }
+        out
+    }
+
+    /// Reads the body of `req` and sends its rows; `gone` once the reader left.
+    async fn stream_body(
+        &self,
+        req: &ChRequest,
+        signal: &AbortSignal,
+        out: &RowSender,
+        gone: &mut bool,
+    ) -> AppResult<u64> {
+        let mut resp = self.client.send(req, signal).await?;
+        let tag = resp.exception_tag.clone();
+        let mut dec = TsvDecoder::new(Fidelity::Whole, None);
+        // No cap on the result: rows leave as they are decoded.
+        dec.set_max_bytes(None);
+        dec.set_old_style_exceptions(self.old_style_exceptions);
+        let mut buf = RowBuffer::default();
+        let mut columns_sent = false;
+        let end = loop {
+            match resp.next_chunk(signal).await? {
+                Chunk::Data(bytes) => {
+                    dec.push(&bytes)
+                        .map_err(|e| self.client.redact_password(e))?;
+                    if !columns_sent && let Some(columns) = dec.columns() {
+                        send_batch(out, signal, RowBatch::Columns(columns.to_vec()), gone).await?;
+                        columns_sent = true;
+                    }
+                    for row in dec.take_rows() {
+                        if let Some(batch) = buf.push(row) {
+                            send_batch(out, signal, batch, gone).await?;
+                        }
+                    }
+                }
+                Chunk::End => break BodyEnd::Complete,
+                Chunk::Broken => break BodyEnd::Broken,
+            }
+        };
+        drop(resp);
+        let (columns, rest) = dec
+            .finish(end, tag.as_deref())
+            .map_err(|e| self.client.redact_password(e))?;
+        if !columns_sent {
+            send_batch(out, signal, RowBatch::Columns(columns), gone).await?;
+        }
+        for row in rest {
+            if let Some(batch) = buf.push(row) {
+                send_batch(out, signal, batch, gone).await?;
+            }
+        }
+        if let Some(batch) = buf.rest() {
+            send_batch(out, signal, batch, gone).await?;
+        }
+        Ok(buf.count())
+    }
+
     /// One statement of the SQL tab, sent as `kind` (see the module docs): `execute`
     /// classifies it first; the tests of the read guard call it directly
     /// ([`Self::execute_as_kind`]).
@@ -1094,6 +1222,10 @@ impl Session for ClickHouseSession {
     ) -> AppResult<ResultSet> {
         self.internal(&stmt.sql, &stmt.params, Fidelity::Preview, Some(cancel))
             .await
+    }
+
+    async fn stream_rows(&self, stmt: &Statement, out: RowSender) -> AppResult<u64> {
+        self.stream(stmt, &out).await
     }
 
     /// Read only in the grid (spec §5): never a write from there.

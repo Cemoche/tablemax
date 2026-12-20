@@ -170,12 +170,12 @@ fn push_order(b: &mut Builder, info: &TableInfo, sort: Option<&(String, SortDir)
     Ok(())
 }
 
-/// The file export reads PostgreSQL, MySQL / MariaDB and SQLite only (`Session::stream_rows`).
+/// The file export reads PostgreSQL, MySQL / MariaDB, SQLite and ClickHouse
+/// (`Session::stream_rows`).
 fn export_dialect(d: Dialect) -> AppResult<()> {
     match d {
-        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => Ok(()),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite | Dialect::ClickHouse => Ok(()),
         Dialect::SqlServer => Err(invalid("export is not supported yet on SQL Server")),
-        Dialect::ClickHouse => Err(invalid("export is not supported yet on ClickHouse")),
     }
 }
 
