@@ -45,16 +45,16 @@ const setupKeymap = async () => {
   return r;
 };
 
-test("settings_sections_and_fields: General, Table, Editor, Fonts & Themes and Keymap, each with its labelled fields", async () => {
+test("settings_sections_and_fields: General, Table, Editor, Fonts & Themes, Backup Tools and Keymap, each with its labelled fields", async () => {
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, interfaceScale: 1.15, dataFontSize: 14, editorFontSize: 15 } });
   setup();
   const list = screen.getByRole("tablist", { name: strings.settings.sectionsLabel });
   expect(list).toHaveAttribute("aria-orientation", "vertical");
   const tabs = within(list).getAllByRole("tab");
-  expect(tabs.map((t) => t.textContent)).toEqual([SEC.general, SEC.table, SEC.editor, SEC.fonts, SEC.keymap]);
+  expect(tabs.map((t) => t.textContent)).toEqual([SEC.general, SEC.table, SEC.editor, SEC.fonts, SEC.backupTools, SEC.keymap]);
   // General is shown first; one Tab stop for the list (the selected section).
   expect(tabs[0]).toHaveAttribute("aria-selected", "true");
-  expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1]);
+  expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1, -1, -1, -1]);
   const panel = () => screen.getByRole("tabpanel");
   expect(panel()).toHaveAccessibleName(SEC.general);
   expect(tabs[0]).toHaveAttribute("aria-controls", panel().id);
@@ -68,7 +68,7 @@ test("settings_sections_and_fields: General, Table, Editor, Fonts & Themes and K
   // Every section stays mounted (drafts survive a switch); the others are hidden, each
   // tab controlling its own panel.
   const panels = document.querySelectorAll('[role="tabpanel"]');
-  expect(panels).toHaveLength(5);
+  expect(panels).toHaveLength(6);
   expect([...panels].filter((p) => !(p as HTMLElement).hidden)).toEqual([panel()]);
   for (const t of tabs) {
     const own = document.getElementById(t.getAttribute("aria-controls") ?? "");
@@ -153,6 +153,24 @@ test("the section list moves with the arrow keys, Home and End", async () => {
   await userEvent.keyboard("{Home}");
   expect(tab(SEC.general)).toHaveFocus();
   expect(tab(SEC.general)).toHaveAttribute("aria-selected", "true");
+});
+
+test("the Backup Tools section is listed, reached with the keyboard, and scans only once shown", async () => {
+  vi.mocked(ipc.backupTools).mockResolvedValue({ folders: [], tools: [] });
+  setup();
+  // Every section is mounted: the hidden Backup Tools one asks the backend nothing yet.
+  expect(ipc.backupTools).not.toHaveBeenCalled();
+  const tab = (name: string) => screen.getByRole("tab", { name });
+  tab(SEC.fonts).focus();
+  await userEvent.click(tab(SEC.fonts));
+  await userEvent.keyboard("{ArrowDown}");
+  expect(tab(SEC.backupTools)).toHaveFocus();
+  expect(tab(SEC.backupTools)).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("tabpanel")).toHaveAccessibleName(SEC.backupTools);
+  expect(await screen.findByText(strings.backupTools.emptyTitle)).toBeInTheDocument();
+  expect(ipc.backupTools).toHaveBeenCalledTimes(1);
+  await userEvent.keyboard("{ArrowDown}");
+  expect(tab(SEC.keymap)).toHaveFocus();
 });
 
 test("interface_size_control_updates_zoom: choosing a size zooms the window at once and saves it", async () => {

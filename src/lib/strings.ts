@@ -1758,6 +1758,7 @@ export const strings = {
       table: "Table",
       editor: "Editor",
       fonts: "Fonts & Themes",
+      backupTools: "Backup Tools",
       keymap: "Keymap",
     },
     theme: "Theme",
@@ -3406,6 +3407,37 @@ export const strings = {
       minutes: (m: number, s: number) => `${m} min ${String(s).padStart(2, "0")} s`,
       hours: (h: number, m: number) => `${h} h ${String(m).padStart(2, "0")} min`,
     },
+  },
+  /** Settings → Backup Tools (backup plan, Task 10): the dump tools found and the added folders. */
+  backupTools: {
+    intro:
+      "Backups use the dump tools installed on this computer: pg_dump for PostgreSQL, mysqldump or mariadb-dump for MySQL and MariaDB. The tool is picked by the server's version.",
+    toolsTitle: "Dump tools found",
+    toolsLabel: "Dump tools found",
+    loading: "Looking for dump tools…",
+    loadFailed: (message: string) => `Could not look for dump tools: ${message}`,
+    rescan: "Rescan",
+    kind: { pgDump: "pg_dump", mysqlDump: "mysqldump", mariadbDump: "mariadb-dump" },
+    flavor: { postgres: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB" },
+    /** Where a tool was found. */
+    source: { folder: "Added folder", path: "PATH", known: "System" },
+    emptyTitle: "No dump tool found",
+    emptyHint: "Install your database's client tools, then Rescan; or add the folder that holds them.",
+    installLabel: "How to install the dump tools",
+    /** One line per system: the system, then what to install. */
+    install: [
+      { system: "Debian / Ubuntu", how: "sudo apt install postgresql-client, default-mysql-client or mariadb-client" },
+      { system: "Fedora", how: "sudo dnf install postgresql, community-mysql or mariadb" },
+      { system: "macOS (Homebrew)", how: "brew install libpq, mysql-client or mariadb (keg-only: add its bin folder)" },
+      { system: "Windows", how: "the official PostgreSQL, MySQL or MariaDB installer, then add its bin folder" },
+    ],
+    foldersTitle: "Added folders",
+    foldersLabel: "Added folders",
+    foldersHint: "Searched first, before the PATH and the usual install places.",
+    noFolders: "No folder added.",
+    addFolder: "Add Folder…",
+    removeFolder: (folder: string) => `Remove ${folder}`,
+    remove: "Remove",
   },
   /** The command console of a key-value connection (Redis; plan redis-01 Task 11). */
   console: {
