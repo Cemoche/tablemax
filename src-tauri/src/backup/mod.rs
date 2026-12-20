@@ -300,6 +300,8 @@ pub struct DumpTool {
 pub struct BackupToolsState {
     pub folders: Vec<String>,
     pub tools: Vec<DumpTool>,
+    /// The oldest `pg_dump` used (`tools::PG_DUMP_MIN_MAJOR`): the list says why an older one is not.
+    pub pg_dump_min_major: u32,
 }
 
 /// What goes into the backup.
@@ -541,9 +543,10 @@ mod tests {
             serde_json::to_value(BackupToolsState {
                 folders: vec!["/opt/pg/bin".into()],
                 tools: vec![tool()],
+                pg_dump_min_major: tools::PG_DUMP_MIN_MAJOR,
             })
             .unwrap(),
-            json!({"folders": ["/opt/pg/bin"], "tools": [serde_json::to_value(tool()).unwrap()]})
+            json!({"folders": ["/opt/pg/bin"], "tools": [serde_json::to_value(tool()).unwrap()], "pgDumpMinMajor": 12})
         );
     }
 
