@@ -134,6 +134,46 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     StatementClass::Read
 }
 
+/// Whether `sql`, run in a SQL tab session, may change what the later statements of that
+/// session do, so that classifying them one by one no longer holds (#643). ClickHouse
+/// only: its SQL tab runs in a server session (`session_id`), where a `SET` stays in force
+/// for every later request (`SET stream_like_engine_allow_direct_select = 1` makes a
+/// `SELECT` from a Kafka table consume messages; `SET dialect = 'prql'` makes the server
+/// read later texts as another language). See [`clickhouse::changes_session`].
+pub fn changes_session(dialect: Dialect, sql: &str) -> bool {
+    dialect == Dialect::ClickHouse && clickhouse::changes_session(sql)
+}
+
+/// The class of `sql` run in a SQL tab session: [`classify`], except that every statement
+/// of a session where an earlier one may have changed the settings
+/// (`session_changed`, see [`changes_session`]) is a `Write`, until the session is replaced
+/// (a new SQL tab session, or a reconnect). Safe mode then asks before each statement of
+/// that session: what it reads can no longer be told from its text.
+pub fn classify_in_session(dialect: Dialect, session_changed: bool, sql: &str) -> StatementClass {
+    if session_changed && dialect == Dialect::ClickHouse {
+        return StatementClass::Write;
+    }
+    classify(dialect, sql)
+}
+
+/// The classes of a batch run in order in one session ([`classify_in_session`]): a
+/// statement after one that [`changes_session`] is a `Write`.
+pub fn classify_batch(
+    dialect: Dialect,
+    session_changed: bool,
+    statements: &[String],
+) -> Vec<StatementClass> {
+    let mut changed = session_changed;
+    statements
+        .iter()
+        .map(|sql| {
+            let class = classify_in_session(dialect, changed, sql);
+            changed |= changes_session(dialect, sql);
+            class
+        })
+        .collect()
+}
+
 /// Executable comments a MySQL statement may hold and still be read every way (each one
 /// as code or as a comment: 2^n readings); with more it is a `Write`.
 const MAX_EXEC_COMMENTS: u32 = 4;
@@ -884,6 +924,40 @@ fn is_bare_name(dialect: Dialect, toks: &[Tok]) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// #643: on ClickHouse, a statement after one that may change the session's settings is
+    /// a write, in the same batch and in the batches after it; other dialects are not
+    /// concerned.
+    #[test]
+    fn a_session_whose_settings_changed_has_no_reads() {
+        use StatementClass::{Read, Write};
+        let batch = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let ch = Dialect::ClickHouse;
+        assert_eq!(
+            classify_batch(
+                ch,
+                false,
+                &batch(&["SELECT 1", "SET dialect = 'prql'", "SELECT 1"])
+            ),
+            [Read, Write, Write]
+        );
+        assert_eq!(
+            classify_batch(ch, false, &batch(&["SELECT 1", "SHOW TABLES"])),
+            [Read, Read]
+        );
+        assert_eq!(classify_batch(ch, true, &batch(&["SELECT 1"])), [Write]);
+        assert!(changes_session(ch, "SET max_threads = 1"));
+        assert!(!changes_session(ch, "SELECT 1"));
+        assert_eq!(classify_in_session(ch, true, "SELECT 1"), Write);
+        assert_eq!(classify_in_session(ch, false, "SELECT 1"), Read);
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            assert!(!changes_session(d, "SET search_path = x"));
+            assert_eq!(
+                classify_batch(d, true, &batch(&["SET x = 1", "SELECT 1"])),
+                [Write, Read]
+            );
+        }
+    }
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
