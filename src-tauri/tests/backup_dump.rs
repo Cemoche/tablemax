@@ -521,9 +521,20 @@ impl Events {
     }
 }
 
+/// The tool the preview shows (`backup_start` previews before the dialog).
+async fn shown(fx: &Fx, ws: &str, req: &BackupRequest) -> String {
+    tablemax_lib::backup::preview::preview(&fx.mgr, &fx.state, ws, req)
+        .await
+        .unwrap()
+        .tool
+        .map(|t| t.id)
+        .unwrap_or_default()
+}
+
 async fn backup(fx: &Fx, ws: &str, req: BackupRequest, target: &Path) -> Events {
     let (sink, events) = sink();
-    start(&fx.mgr, &fx.state, ws, req, target.to_path_buf(), sink)
+    let tool = shown(fx, ws, &req).await;
+    start(&fx.mgr, &fx.state, ws, req, &tool, target.to_path_buf(), sink)
         .await
         .unwrap();
     events
@@ -837,7 +848,8 @@ async fn cancel_kills_and_leaves_no_file() {
         let target = fx.out("big.bak");
         std::fs::write(&target, "old").unwrap();
         let (sink, mut events) = sink();
-        let started = start(&fx.mgr, &fx.state, &ws, request(format), target.clone(), sink)
+        let tool = shown(&fx, &ws, &request(format)).await;
+        let started = start(&fx.mgr, &fx.state, &ws, request(format), &tool, target.clone(), sink)
             .await
             .unwrap();
         let first = events.next().await;

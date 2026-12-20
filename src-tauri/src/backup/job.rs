@@ -14,7 +14,10 @@
 //! that handle is the tool's stdout (no `--file=` / `--result-file=`: a tool opening a path
 //! would follow a link swapped in at the part's name and truncate its target); the gzip reads
 //! and writes held handles; the commit syncs, makes owner-only and checks the name through
-//! them. Windows keeps the output argument (text-mode stdout; links there need a privilege).
+//! them. Windows keeps the output argument (a text-mode stdout would turn `\n` into
+//! `\r\n`): there the part is created without delete sharing, so while the app holds it its
+//! name can be neither deleted nor renamed, and no link (Developer Mode lets any user make
+//! one) can take its place before the tool opens it.
 //! At app exit `Transfers::shutdown` kills the tool synchronously (`child::TreeKiller`), as
 //! macOS would otherwise leave it running. A crash of the app (not a quit) leaves the hidden,
 //! owner-only `.<name>.<tag>.tablemax-part` next to the target; nothing sweeps it yet (#984).
@@ -69,6 +72,9 @@ pub const SSH_NOT_YET: &str = "backing up through an SSH tunnel is not available
 pub const STEP_STARTING: &str = "Starting";
 /// The step of the gzip phase.
 pub const STEP_COMPRESSING: &str = "Compressing";
+/// The tool the preview showed is no longer the one the job would run.
+pub const TOOL_CHANGED: &str =
+    "the backup tool changed since the backup window showed it: check the window and start again";
 /// Characters of a tool line kept as the step.
 const MAX_STEP_CHARS: usize = 160;
 /// Characters of a tool line kept in an error message.
@@ -131,6 +137,7 @@ pub async fn start(
     backup: &BackupState,
     workspace_id: &str,
     req: BackupRequest,
+    shown_tool: &str,
     target: PathBuf,
     sink: EventSink,
 ) -> AppResult<TransferStart> {
@@ -184,6 +191,11 @@ pub async fn start(
         req.tool_id.is_some(),
         |t: &DumpTool| args_for(t, Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER)),
     )?;
+    // Exactly the tool the preview before the dialog showed: one that vanished or changed
+    // since (a rescan, a folder removed) is refused rather than replaced.
+    if tool.id != shown_tool {
+        return Err(invalid(TOOL_CHANGED));
+    }
     let input = |secret_file: &Path, output: &Path| args_for(&tool, secret_file, output);
 
     // The keyring is read here, right before the run; the string is wiped once written.
@@ -234,8 +246,9 @@ pub async fn start(
 /// On Unix the tool writes the dump to its standard output, which is the part file's
 /// handle the app holds: its `--file=` / `--result-file=` argument goes, so the tool never
 /// opens a path (one swapped for a link would be followed and truncated). Windows keeps it
-/// (a text-mode stdout would turn `\n` into `\r\n`; a link there needs a privilege).
-fn output_by_handle(argv: Vec<OsString>, tool: ToolKind, part: &Path) -> AppResult<Vec<OsString>> {
+/// (a text-mode stdout would turn `\n` into `\r\n`; the part's name is locked against
+/// delete and rename while the app holds it, `private_fs::create_new_private_rw`).
+pub(super) fn output_by_handle(argv: Vec<OsString>, tool: ToolKind, part: &Path) -> AppResult<Vec<OsString>> {
     if cfg!(windows) {
         return Ok(argv);
     }
@@ -380,9 +393,12 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
     job.set_canceller(killer.clone());
     // App exit kills it synchronously (no runtime is left to run the canceller then).
     let tree = running.tree_killer();
-    job.set_hard_kill(Arc::new(move || tree.kill_now()));
-    // A cancel (or exit) raised before the two lines above only set the flag.
+    let hard = tree.clone();
+    job.set_hard_kill(Arc::new(move || hard.kill_now()));
+    // A cancel (or exit) raised before the two lines above only set the flag: kill now,
+    // synchronously (at exit the async cancel below may never run).
     if job.is_cancelled() {
+        tree.kill_now();
         let _ = killer.cancel().await;
     }
     let step = Mutex::new(STEP_STARTING.to_string());
@@ -716,7 +732,13 @@ exit 9
 
     async fn go(fx: &Fx, ws: &str, req: BackupRequest, target: &Path) -> (TransferStart, Events) {
         let (sink, events) = sink();
-        let started = start(&fx.mgr, &fx.state, ws, req, target.to_path_buf(), sink)
+        let shown = crate::backup::preview::preview(&fx.mgr, &fx.state, ws, &req)
+            .await
+            .unwrap()
+            .tool
+            .map(|t| t.id)
+            .unwrap_or_default();
+        let started = start(&fx.mgr, &fx.state, ws, req, &shown, target.to_path_buf(), sink)
             .await
             .unwrap();
         (started, events)
@@ -898,7 +920,7 @@ exit 9
             }
             let _ = tx.send(e);
         });
-        start(&fx.mgr, &fx.state, "w", with_tool(BackupFormat::Custom, &t), target.clone(), sink)
+        start(&fx.mgr, &fx.state, "w", with_tool(BackupFormat::Custom, &t), &t.id, target.clone(), sink)
             .await
             .unwrap();
         let e = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
@@ -920,21 +942,21 @@ exit 9
         insert(&fx, "pg", pg_cfg(), "17.2", TlsState::Off);
         let dir = out_dir(&fx);
         let (sink, _events) = sink();
-        let e = start(&fx.mgr, &fx.state, "pg", request(BackupFormat::Custom), dir.join("a.dump"), sink.clone())
+        let e = start(&fx.mgr, &fx.state, "pg", request(BackupFormat::Custom), "", dir.join("a.dump"), sink.clone())
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::NotFound, "{}", e.message);
         assert!(e.message.contains("pg_dump 17 or later"), "{}", e.message);
         // A custom archive of MySQL, SQLite, SSH: refused.
         insert(&fx, "my", my_cfg(), "8.0.36", TlsState::Off);
-        let e = start(&fx.mgr, &fx.state, "my", request(BackupFormat::Custom), dir.join("a.sql"), sink.clone())
+        let e = start(&fx.mgr, &fx.state, "my", request(BackupFormat::Custom), "", dir.join("a.sql"), sink.clone())
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
         let mut lite = cfg(DriverKind::Sqlite);
         lite.sqlite_path = Some("/data/app.db".into());
         insert(&fx, "lite", lite, "3.45.1", TlsState::NotApplicable);
-        let e = start(&fx.mgr, &fx.state, "lite", request(BackupFormat::SqliteFile), dir.join("a.sqlite"), sink.clone())
+        let e = start(&fx.mgr, &fx.state, "lite", request(BackupFormat::SqliteFile), "", dir.join("a.sqlite"), sink.clone())
             .await
             .unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SQLITE_NOT_YET));
@@ -948,7 +970,7 @@ exit 9
             secret_mode: PasswordMode::None,
         });
         insert(&fx, "ssh", ssh, "16.4", TlsState::Off);
-        let e = start(&fx.mgr, &fx.state, "ssh", request(BackupFormat::Plain), dir.join("a.sql"), sink)
+        let e = start(&fx.mgr, &fx.state, "ssh", request(BackupFormat::Plain), "", dir.join("a.sql"), sink)
             .await
             .unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SSH_NOT_YET));
@@ -1049,6 +1071,25 @@ exit 9
         assert!(written.contains("Ver 8.0.36"), "{written}");
         assert!(notes.iter().any(|n| n.contains("is used instead")), "{notes:?}");
         assert_eq!(notes, shown.warnings);
+    }
+
+    /// The tool the preview showed vanished or changed before the job: refused, nothing
+    /// left behind, the keyring not read.
+    #[tokio::test]
+    async fn job_refuses_a_tool_other_than_the_one_shown() {
+        let fx = fixture();
+        let t = pg_tool(&fx).await;
+        mode(&t, "ok");
+        insert(&fx, "w", pg_cfg(), "16.4", TlsState::Off);
+        let dir = out_dir(&fx);
+        let (sink, _events) = sink();
+        let e = start(&fx.mgr, &fx.state, "w", with_tool(BackupFormat::Plain, &t), "0123456789abcdef", dir.join("a.sql"), sink)
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TOOL_CHANGED));
+        assert!(files(&dir).is_empty());
+        assert!(tool_pid(&t).is_none(), "nothing ran");
+        assert_eq!(fx.mgr.transfers().running("w"), 0);
     }
 
     /// App exit (`Transfers::shutdown`, no runtime needed) kills a running tool at once and

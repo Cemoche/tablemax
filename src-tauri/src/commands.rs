@@ -960,6 +960,8 @@ pub async fn backup_start(
     if let Some(missing) = &preview.missing {
         return Err(backup::job::missing_error(missing));
     }
+    // The job runs exactly this tool, or refuses.
+    let shown_tool = preview.tool.as_ref().map(|t| t.id.clone()).unwrap_or_default();
     let kind = backup::preview::save_kind(&request);
     let suffix = format!(".{}", kind.extension());
     let stem = preview.file_name.strip_suffix(&suffix).unwrap_or(&preview.file_name);
@@ -970,7 +972,7 @@ pub async fn backup_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    backup::job::start(&state, &backup, &workspace_id, request, target, sink)
+    backup::job::start(&state, &backup, &workspace_id, request, &shown_tool, target, sink)
         .await
         .map(Some)
 }

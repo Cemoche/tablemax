@@ -101,7 +101,12 @@ pub async fn preview(
     if target.through_ssh {
         argv = argv.into_iter().map(show_tunnel_port).collect();
     }
-    let command = args::display_command(Path::new(&tool.path), &argv);
+    // What the job runs: on Unix the dump goes to stdout, the part file's handle (`job`).
+    let argv = super::job::output_by_handle(argv, tool.kind, Path::new(OUTPUT_FILE_PLACEHOLDER))?;
+    let mut command = args::display_command(Path::new(&tool.path), &argv);
+    if !cfg!(windows) {
+        command.push_str(&format!(" > '{OUTPUT_FILE_PLACEHOLDER}'"));
+    }
     Ok(BackupPreview {
         server_version: target.server_text,
         flavor: Some(server.flavor),
@@ -563,7 +568,8 @@ pub(crate) mod tests {
         assert!(p.warnings.iter().any(|w| w.contains("older than the server")), "{:?}", p.warnings);
         let command = p.command.unwrap();
         assert!(command.contains("--defaults-file=") && command.contains(PASSWORD_FILE_PLACEHOLDER));
-        assert!(command.ends_with("-- shop"), "{command}");
+        assert!(command.ends_with("-- shop > '<output file>'"), "{command}");
+        assert!(!command.contains("--result-file"), "{command}");
 
         // A MySQL connection that reaches MariaDB 11.4: MariaDB's own 10.11 tool.
         insert(&fx, "ma", c, "11.4.2-MariaDB-ubu2404", TlsState::Off);

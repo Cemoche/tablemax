@@ -366,9 +366,9 @@ pub fn child_env(
 
 /// Blanks the password out of a tool's output: the password as typed and as written in the
 /// password files (escaped) become [`REDACTED`]. Keeps its copy in memory only; `Debug`
-/// never prints it.
+/// never prints it. Its copies, and the unscrubbed text of a line, are wiped when dropped.
 pub struct Scrubber {
-    needles: Vec<String>,
+    needles: Vec<Zeroizing<String>>,
 }
 
 impl Scrubber {
@@ -376,7 +376,7 @@ impl Scrubber {
         let mut needles = Vec::new();
         if let Some(s) = secret.filter(|s| !s.is_empty()) {
             // Longest first: an escaped form contains pieces of the raw one.
-            for n in [mysql_escape(s), pgpass_escape(s), s.to_string()] {
+            for n in [mysql_escape(s), pgpass_escape(s), s.to_string()].map(Zeroizing::new) {
                 if !needles.contains(&n) {
                     needles.push(n);
                 }
@@ -388,17 +388,17 @@ impl Scrubber {
 
     /// Bytes of the longest form it blanks (0 when it blanks nothing).
     pub fn longest(&self) -> usize {
-        self.needles.first().map_or(0, String::len)
+        self.needles.first().map_or(0, |n| n.len())
     }
 
     pub fn clean(&self, line: &str) -> String {
-        let mut out = line.to_string();
+        let mut out = Zeroizing::new(line.to_string());
         for n in &self.needles {
             if out.contains(n.as_str()) {
-                out = out.replace(n.as_str(), REDACTED);
+                out = Zeroizing::new(out.replace(n.as_str(), REDACTED));
             }
         }
-        out
+        out.as_str().to_string()
     }
 }
 

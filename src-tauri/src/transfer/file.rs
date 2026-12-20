@@ -427,7 +427,9 @@ impl FileSink {
 /// A crash (not a quit: `Transfers::shutdown` removes the parts) leaves the hidden,
 /// owner-only `.<name>.<tag>.tablemax-part` next to the target.
 pub struct PartFile {
-    file: File,
+    /// Held until the move or the removal (Windows: closed right before them, as it does
+    /// not share delete).
+    file: Option<File>,
     path: PathBuf,
     target: PathBuf,
     how: Finish,
@@ -457,7 +459,7 @@ fn reserve_part(target: &Path, how: Option<Finish>, job: &Job) -> AppResult<Part
     });
     match made {
         Ok((file, how)) => Ok(PartFile {
-            file,
+            file: Some(file),
             path,
             target: target.to_path_buf(),
             how,
@@ -484,7 +486,47 @@ fn same_file(path: &Path, file: &File) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+/// Volume serial number and file index of an open handle.
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
+/// The name still is the file of `file`: not a link (the name is opened as itself, never
+/// followed), same volume and file index.
+#[cfg(windows)]
+fn same_file(path: &Path, file: &File) -> AppResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let swapped = || AppError::new(ErrorKind::Io, "could not save the file: its part file was replaced meanwhile");
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {}
+        _ => return Err(swapped()),
+    }
+    let named = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|_| swapped())?;
+    match (file_id(&named), file_id(file)) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        _ => Err(swapped()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(path: &Path, _file: &File) -> AppResult<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => Ok(()),
@@ -513,12 +555,12 @@ impl PartFile {
 
     /// The held handle (read and write).
     pub fn file(&self) -> &File {
-        &self.file
+        self.file.as_ref().expect("held until the move or the removal")
     }
 
     /// Its size now, read on the held handle (0 when it cannot be read).
     pub fn size(&self) -> u64 {
-        self.file.metadata().map_or(0, |m| m.len())
+        self.file().metadata().map_or(0, |m| m.len())
     }
 
     /// Syncs the held handle, makes it owner-only through it, checks the name still is this
@@ -545,13 +587,17 @@ impl PartFile {
 
     fn commit_now(mut self, abandoned: &AtomicBool) -> AppResult<u64> {
         let write_err = |e| io_err("could not write the file", e);
-        self.file.sync_all().map_err(write_err)?;
-        private_fs::restrict_open_file(&self.file, 0o600).map_err(write_err)?;
+        self.file().sync_all().map_err(write_err)?;
+        private_fs::restrict_open_file(self.file(), 0o600).map_err(write_err)?;
         let size = self.size();
         if abandoned.load(Ordering::SeqCst) {
             return Err(timed_out());
         }
-        same_file(&self.path, &self.file)?;
+        same_file(&self.path, self.file())?;
+        // Closed before the move: Windows refuses to rename a file open without delete
+        // sharing (the window this leaves there, between the check and the move, is the one
+        // the type's docs name).
+        drop(self.file.take());
         finish(&self.path, &self.target, self.how)?;
         self.committed = true;
         self.parts.remove(&self.path);
@@ -571,6 +617,7 @@ impl std::fmt::Debug for PartFile {
 impl Drop for PartFile {
     fn drop(&mut self) {
         if !self.committed {
+            drop(self.file.take());
             // Only the name this part still has: a link swapped in is removed, never followed.
             let _ = fs::remove_file(&self.path);
             self.parts.remove(&self.path);
@@ -1041,5 +1088,30 @@ mod tests {
         fs::write(part.path(), "foreign").unwrap();
         assert!(part.commit().await.is_err());
         assert!(!target.exists());
+    }
+
+    /// Windows: while the job holds the part, its name can be neither deleted nor renamed
+    /// (no delete sharing), the tool can still open it to write, and the commit moves it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_part_cannot_be_deleted_or_renamed_while_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shop.sql");
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Backup).unwrap();
+        let part = PartFile::reserve(&target, &job).unwrap();
+        assert!(fs::remove_file(part.path()).is_err(), "delete refused");
+        assert!(fs::rename(part.path(), dir.path().join("moved")).is_err(), "rename refused");
+        // A tool opening it by name to write (as `--result-file` does) still can.
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(part.path())
+            .unwrap()
+            .write_all(b"dump")
+            .unwrap();
+        assert_eq!(part.commit().await.unwrap(), 4);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "dump");
+        assert_eq!(names(dir.path()), vec!["shop.sql"]);
     }
 }
