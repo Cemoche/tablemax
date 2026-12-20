@@ -1462,10 +1462,13 @@ impl<'a> Target<'a> {
                     s.key_file.as_deref(),
                 )
             }),
-            mongo: c
-                .mongo
-                .as_ref()
-                .map(|m| (m.srv, m.extra_hosts.as_slice(), m.auth_mechanism)),
+            // A MongoDB row stored without settings is the default topology: the form sends
+            // those back, and that is not another target (#991).
+            mongo: match (&c.mongo, c.kind) {
+                (Some(m), _) => Some((m.srv, m.extra_hosts.as_slice(), m.auth_mechanism)),
+                (None, DriverKind::MongoDb) => Some((false, &[], MongoAuth::Default)),
+                (None, _) => None,
+            },
         }
     }
 }
@@ -3396,6 +3399,40 @@ mod tests {
             let mut b = base.clone();
             edit(b.mongo.as_mut().unwrap());
             assert!(secret_follows(&base, &b, SecretKind::DbPassword), "{:?}", b.mongo);
+        }
+    }
+
+    /// A MongoDB row stored without settings (`mongo: None`, an old row) and sent back by the
+    /// form with the default settings is the same target (#991): its secret follows, so the
+    /// password is not asked a second time. A real topology change still is another target.
+    #[test]
+    fn secret_follows_a_mongo_row_without_settings_as_the_defaults() {
+        let mut stored = cfg("m", PasswordMode::Keyring);
+        stored.kind = DriverKind::MongoDb;
+        stored.mongo = None;
+        let defaults = MongoSettings {
+            srv: false,
+            extra_hosts: vec![],
+            auth_source: None,
+            auth_mechanism: MongoAuth::Default,
+            replica_set: None,
+            options: vec![],
+        };
+        let mut sent = stored.clone();
+        sent.mongo = Some(defaults.clone());
+        for kind in SecretKind::ALL {
+            assert!(secret_follows(&stored, &sent, kind), "{kind:?}");
+            assert!(secret_follows(&sent, &stored, kind), "{kind:?}");
+        }
+        assert_eq!(target_id(&stored), target_id(&sent));
+        for edit in [
+            (|m: &mut MongoSettings| m.srv = true) as fn(&mut MongoSettings),
+            |m| m.extra_hosts.push("evil.example:27017".into()),
+            |m| m.auth_mechanism = MongoAuth::Plain,
+        ] {
+            let mut other = sent.clone();
+            edit(other.mongo.as_mut().unwrap());
+            assert!(!secret_follows(&stored, &other, SecretKind::DbPassword), "{:?}", other.mongo);
         }
     }
 
