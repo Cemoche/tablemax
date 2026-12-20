@@ -107,7 +107,7 @@ const tableTab = async (page: Page) => {
 };
 
 /** The sections of the settings dialog (`strings.settings.sections`). */
-const SETTINGS_SECTIONS = ["General", "Table", "Editor", "Fonts & Themes", "Keymap"];
+const SETTINGS_SECTIONS = ["General", "Table", "Editor", "Fonts & Themes", "Backup Tools", "Keymap"];
 
 interface Screen {
   name: string;
@@ -215,9 +215,21 @@ const SCREENS: Screen[] = [
         const tab = page.getByRole("dialog").getByRole("tab", { name: section, exact: true });
         await tab.click();
         await expect(tab).toHaveAttribute("aria-selected", "true");
+        if (section === "Backup Tools") {
+          await expect(page.getByRole("list", { name: "Dump tools found" })).toBeVisible();
+        }
       },
     }),
   ),
+  {
+    name: "settings dialog: Backup Tools, no tool found (install help)",
+    scenario: { backupTools: { folders: [], tools: [] } },
+    open: async (page) => {
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("dialog").getByRole("tab", { name: "Backup Tools", exact: true }).click();
+      await expect(page.getByText("No dump tool found")).toBeVisible();
+    },
+  },
   {
     name: "update question of the second launch",
     scenario: { updates: { askNow: true } },
