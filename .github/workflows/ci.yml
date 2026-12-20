@@ -142,6 +142,14 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Clippy, the shipped configuration (no test-hooks feature)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
+      # pg_dump, mysqldump and mariadb-dump of the backup tests (scripts/test-tools.sh, pinned
+      # .deb files unpacked into ~/.cache/tablemax/test-tools): cached by the script's own fingerprint, so a
+      # changed pin downloads again.
+      - name: Backup tools cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/tablemax/test-tools
+          key: test-tools-${{ runner.os }}-${{ hashFiles('scripts/test-tools.sh') }}
       - name: Start the test databases and sshd
         run: bash scripts/test-dbs.sh up
       - name: cargo test (same as pnpm test:rust)

@@ -2,6 +2,7 @@
 //! SQL Server, ClickHouse, Redis).
 #![allow(dead_code)]
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tablemax_lib::driver::tls::{SslConfig, SslMode, install_crypto_provider};
@@ -282,6 +283,33 @@ pub fn tls_file(name: &str) -> String {
         panic!("TABLEMAX_TEST_TLS_DIR is not set: run `pnpm test:rust` (scripts/test-dbs.sh up)")
     });
     format!("{dir}/{name}")
+}
+
+/// The folder `scripts/test-tools.sh` installed the native backup tools into
+/// (`TABLEMAX_TEST_TOOLS_DIR`): `pg16/bin`, `mysql80/bin`, `mariadb1011/bin`.
+pub fn tools_dir() -> PathBuf {
+    let dir = std::env::var("TABLEMAX_TEST_TOOLS_DIR").unwrap_or_else(|_| {
+        panic!("TABLEMAX_TEST_TOOLS_DIR is not set: run `pnpm test:rust` (scripts/test-dbs.sh up)")
+    });
+    PathBuf::from(dir)
+}
+
+/// The `bin` folder of each tool family, in the order the backup tests add them to the tool
+/// registry. Panics naming `scripts/test-tools.sh` when a folder is missing.
+pub fn tool_folders() -> Vec<PathBuf> {
+    let root = tools_dir();
+    ["pg16", "mysql80", "mariadb1011"]
+        .iter()
+        .map(|family| {
+            let bin = root.join(family).join("bin");
+            assert!(
+                bin.is_dir(),
+                "{} is missing: run `scripts/test-tools.sh` (`pnpm test:rust` does it)",
+                bin.display()
+            );
+            bin
+        })
+        .collect()
 }
 
 /// TLS settings with an optional CA from the test material.
