@@ -778,3 +778,585 @@ async fn mid_stream_exception_redacts_the_password() {
         assert!(e.message.contains("leak <redacted> here"), "{}", e.message);
     }
 }
+
+// ---- Task 8: structure, DDL, grid pages and filters ----
+
+use tablemax_lib::driver::meta::TableInfo;
+use tablemax_lib::driver::query::{
+    Filter, FilterCombine, FilterOp, build_filtered_count, build_page, read_count,
+};
+use tablemax_lib::driver::{Dialect, PageRequest, ResultSet, SortDir};
+
+async fn info(s: &ClickHouseSession, db: &str, name: &str) -> TableInfo {
+    s.table_info(&obj(db, name))
+        .await
+        .unwrap_or_else(|e| panic!("table_info {db}.{name}: {:?} {}", e.kind, e.message))
+}
+
+fn filter(column: Option<&str>, op: FilterOp, values: &[&str]) -> Filter {
+    Filter {
+        column: column.map(str::to_string),
+        op,
+        values: values.iter().map(|v| v.to_string()).collect(),
+    }
+}
+
+/// One page of `info` as the grid reads it (`build_page` sent by `query`).
+async fn page(
+    s: &ClickHouseSession,
+    info: &TableInfo,
+    filters: Vec<Filter>,
+    sort: Option<(&str, SortDir)>,
+) -> ResultSet {
+    let req = PageRequest {
+        object: info.object.clone(),
+        limit: 100,
+        offset: 0,
+        sort: sort.map(|(c, d)| (c.to_string(), d)),
+        filters,
+        combine: FilterCombine::And,
+    };
+    let stmt = build_page(Dialect::ClickHouse, info, &req).unwrap();
+    s.query(&stmt)
+        .await
+        .unwrap_or_else(|e| panic!("{}: {:?} {}", stmt.sql, e.kind, e.message))
+}
+
+/// The cells of column `col` of `rs`, in order.
+fn column(rs: &ResultSet, col: &str) -> Vec<CellValue> {
+    let i = rs
+        .columns
+        .iter()
+        .position(|c| c.name == col)
+        .unwrap_or_else(|| panic!("no column {col}"));
+    rs.rows.iter().map(|r| r[i].clone()).collect()
+}
+
+fn ints(v: &[i64]) -> Vec<CellValue> {
+    v.iter().map(|n| CellValue::Int(*n)).collect()
+}
+
+/// `events2`: keys, defaults, generated columns, a comment and two skip indexes.
+async fn structure_table(c: &HttpClient, db: &str) {
+    run(
+        c,
+        &format!(
+            "CREATE TABLE {db}.events2 (\
+             event_date Date, user_id UInt64, ts DateTime, \
+             name LowCardinality(Nullable(String)) COMMENT 'who', \
+             d UInt8 DEFAULT 42, m UInt16 MATERIALIZED d * 2, a String ALIAS toString(d), \
+             e UInt8 EPHEMERAL, \
+             INDEX bf name TYPE bloom_filter(0.01) GRANULARITY 4, \
+             INDEX mm d TYPE minmax GRANULARITY 1) \
+             ENGINE = MergeTree ORDER BY (event_date, user_id, toStartOfHour(ts))"
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn table_info_columns_keys_and_indexes() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        structure_table(&c, &db).await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "events2").await;
+        assert_eq!(i.object, obj(&db, "events2"));
+        assert_eq!(i.kind, ObjectKind::Table);
+        let names: Vec<&str> = i.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["event_date", "user_id", "ts", "name", "d", "m", "a"]);
+        let name = i.column("name").unwrap();
+        assert_eq!(name.type_name, "LowCardinality(Nullable(String))");
+        assert_eq!(name.base_type, "String");
+        assert!(name.nullable);
+        assert_eq!(name.comment.as_deref(), Some("who"));
+        let d = i.column("d").unwrap();
+        assert_eq!(d.default.as_deref(), Some("42"));
+        assert!(!d.generated && !d.nullable);
+        assert!(i.column("m").unwrap().generated);
+        assert!(i.column("a").unwrap().generated);
+        assert!(i.primary_key.is_empty());
+        assert_eq!(i.row_key, None);
+        assert!(!i.has_rowid && !i.editable());
+        assert!(i.foreign_keys.is_empty());
+        assert_eq!(i.order_key, ["event_date", "user_id"]);
+        let ix: Vec<&str> = i.indexes.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(ix, ["primary key", "bf", "mm"]);
+        let pk = &i.indexes[0];
+        assert!(pk.primary && !pk.unique);
+        assert_eq!(pk.columns, ["event_date", "user_id", "toStartOfHour(ts)"]);
+        assert_eq!(
+            pk.definition.as_deref(),
+            Some("PRIMARY KEY (event_date, user_id, toStartOfHour(ts))")
+        );
+        assert_eq!(
+            i.indexes[1].definition.as_deref(),
+            Some("INDEX bf name TYPE bloom_filter(0.01) GRANULARITY 4")
+        );
+        assert_eq!(
+            i.indexes[2].definition.as_deref(),
+            Some("INDEX mm d TYPE minmax GRANULARITY 1")
+        );
+        assert!(i.indexes.iter().all(|x| !x.unique));
+        // Views and tables without keys: no primary index, no order key.
+        let v = info(&s, &db, "v").await;
+        assert_eq!(v.kind, ObjectKind::View);
+        assert!(v.indexes.is_empty() && v.order_key.is_empty());
+        let l = info(&s, &db, "logt").await;
+        assert!(l.indexes.is_empty() && l.order_key.is_empty());
+        assert_eq!(info(&s, &db, "dict").await.kind, ObjectKind::View);
+        // Absent: NotFound, for the structure, the DDL and the identity.
+        let missing = obj(&db, "missing");
+        assert_eq!(s.table_info(&missing).await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(s.table_ddl(&missing).await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            s.table_identity(&missing).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        drop_db(&c, &db).await;
+    }
+}
+
+/// The identity: the same as `table_info`'s, unchanged by an index or a comment, changed by
+/// a column change and by a table created again under the same name.
+#[tokio::test]
+async fn identity_follows_columns_and_recreation() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        let o = obj(&db, "events");
+        let first = s.table_identity(&o).await.unwrap().expect("an identity");
+        assert_eq!(info(&s, &db, "events").await.identity.as_deref(), Some(first.as_str()));
+        run(&c, &format!("ALTER TABLE {db}.events ADD INDEX ix name TYPE set(10) GRANULARITY 1")).await;
+        run(&c, &format!("ALTER TABLE {db}.events COMMENT COLUMN name 'n'")).await;
+        assert_eq!(s.table_identity(&o).await.unwrap().as_deref(), Some(first.as_str()));
+        run(&c, &format!("ALTER TABLE {db}.events ADD COLUMN extra UInt8")).await;
+        let added = s.table_identity(&o).await.unwrap().unwrap();
+        assert_ne!(added, first);
+        run(&c, &format!("ALTER TABLE {db}.events DROP COLUMN extra")).await;
+        // Same columns again, same table: the same identity.
+        assert_eq!(s.table_identity(&o).await.unwrap().as_deref(), Some(first.as_str()));
+        // The dictionary reads `events`: dropped first, or the server refuses the drop.
+        run(&c, &format!("DROP DICTIONARY {db}.dict")).await;
+        run(&c, &format!("DROP TABLE {db}.events SYNC")).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {db}.events (id UInt64, name String, at DateTime) \
+                 ENGINE = MergeTree ORDER BY id"
+            ),
+        )
+        .await;
+        let again = s.table_identity(&o).await.unwrap().unwrap();
+        assert_ne!(again, first, "a table created again has another UUID");
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn ddl_of_table_view_materialized_view_and_dictionary() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        let ddl = |name: &'static str| {
+            let (s, db) = (&s, db.clone());
+            async move { s.table_ddl(&obj(&db, name)).await.unwrap() }
+        };
+        let t = ddl("events").await;
+        assert!(t.starts_with(&format!("CREATE TABLE {db}.events")), "{t}");
+        assert!(t.contains("ENGINE = MergeTree"), "{t}");
+        let v = ddl("v").await;
+        assert!(v.starts_with(&format!("CREATE VIEW {db}.v")), "{v}");
+        let mv = ddl("mv").await;
+        assert!(mv.starts_with(&format!("CREATE MATERIALIZED VIEW {db}.mv")), "{mv}");
+        let d = ddl("dict").await;
+        assert!(d.starts_with(&format!("CREATE DICTIONARY {db}.dict")), "{d}");
+        assert!(d.contains("LAYOUT(FLAT())"), "{d}");
+        // A multi-line statement comes back whole, newlines unescaped.
+        assert!(t.contains('\n'), "{t}");
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn page_orders_by_sorting_key_then_user_sort() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = unique("tmx_ch");
+        run(&c, &format!("CREATE DATABASE {db}")).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {db}.p (g UInt8, n UInt8, x String) ENGINE = MergeTree ORDER BY (g, n)"
+            ),
+        )
+        .await;
+        // Two inserts: two parts, read in parallel without an ORDER BY.
+        run(&c, &format!("INSERT INTO {db}.p VALUES (2, 1, 'c'), (1, 2, 'b')")).await;
+        run(&c, &format!("INSERT INTO {db}.p VALUES (1, 1, 'a'), (2, 2, 'd')")).await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "p").await;
+        assert_eq!(i.order_key, ["g", "n"]);
+        let rs = page(&s, &i, Vec::new(), None).await;
+        let x = |rs: &ResultSet| column(rs, "x");
+        let texts = |v: &[&str]| v.iter().map(|t| CellValue::Text(t.to_string())).collect::<Vec<_>>();
+        assert_eq!(x(&rs), texts(&["a", "b", "c", "d"]));
+        // The user's sort first, then the sorting key as tiebreaker.
+        let rs = page(&s, &i, Vec::new(), Some(("n", SortDir::Desc))).await;
+        assert_eq!(x(&rs), texts(&["b", "d", "a", "c"]));
+        let rs = page(&s, &i, Vec::new(), Some(("g", SortDir::Desc))).await;
+        assert_eq!(x(&rs), texts(&["c", "d", "a", "b"]));
+        // Paging: LIMIT / OFFSET over that order.
+        let req = PageRequest {
+            object: i.object.clone(),
+            limit: 2,
+            offset: 1,
+            sort: None,
+            filters: Vec::new(),
+            combine: FilterCombine::And,
+        };
+        let rs = s.query(&build_page(Dialect::ClickHouse, &i, &req).unwrap()).await.unwrap();
+        assert_eq!(x(&rs), texts(&["b", "c"]));
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn every_type_through_a_page() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = unique("tmx_ch");
+        run(&c, &format!("CREATE DATABASE {db}")).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {db}.types_zoo (\
+                 u64 UInt64, i128 Int128, u256 UInt256, i32 Int32, safe UInt64, \
+                 dec Decimal(38, 10), fnan Float64, finf Float32, f Float64, b Bool, \
+                 fs FixedString(4), raw String, s String, d32 Date32, dt64 DateTime64(9), \
+                 dtz DateTime('Asia/Tokyo'), uid UUID, ip4 IPv4, ip6 IPv6, \
+                 en Enum8('a' = 1, 'b\\'' = 2), arr Array(Nullable(String)), \
+                 mp Map(String, UInt8), tp Tuple(a Int32, b String), \
+                 lcn LowCardinality(Nullable(String)), nd Nullable(Decimal(18, 4)), \
+                 sagg SimpleAggregateFunction(sum, UInt64), \
+                 agg AggregateFunction(uniq, UInt64)) ENGINE = MergeTree ORDER BY tuple()"
+            ),
+        )
+        .await;
+        run(
+            &c,
+            &format!(
+                "INSERT INTO {db}.types_zoo SELECT \
+                 18446744073709551615, toInt128('-170141183460469231731687303715884105728'), \
+                 toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935'), \
+                 -42, 9007199254740991, \
+                 toDecimal128('1234567890123456789012345678.0123456789', 10), nan, inf, 0.1, true, \
+                 'ab', unhex('FF00'), 'naïve 🦀', '1900-01-01', '2026-12-08 10:30:00.123456789', \
+                 '2026-12-08 19:30:00', '61f0c404-5cb3-11e7-907b-a6006ad3dba0', '127.0.0.1', \
+                 '2001:db8::1', 'b\\'', [NULL, 'a'], map('a', 1), (1, 'x'), NULL, NULL, \
+                 9007199254740993, uniqState(toUInt64(1))"
+            ),
+        )
+        .await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "types_zoo").await;
+        assert!(i.column("agg").unwrap().binary);
+        assert!(!i.column("sagg").unwrap().binary);
+        let rs = page(&s, &i, Vec::new(), None).await;
+        assert_eq!(rs.rows.len(), 1);
+        let big = |v: &str| CellValue::BigInt(v.into());
+        let text = |v: &str| CellValue::Text(v.into());
+        let want: Vec<(&str, CellValue)> = vec![
+            ("u64", big("18446744073709551615")),
+            ("i128", big("-170141183460469231731687303715884105728")),
+            (
+                "u256",
+                big("115792089237316195423570985008687907853269984665640564039457584007913129639935"),
+            ),
+            ("i32", CellValue::Int(-42)),
+            ("safe", CellValue::Int(9_007_199_254_740_991)),
+            (
+                "dec",
+                CellValue::Decimal("1234567890123456789012345678.0123456789".into()),
+            ),
+            ("fnan", text("NaN")),
+            ("finf", text("Infinity")),
+            ("f", CellValue::Float(0.1)),
+            ("b", CellValue::Bool(true)),
+            ("fs", text("ab")),
+            (
+                "raw",
+                CellValue::Bytes {
+                    len: 2,
+                    hex_preview: "ff00".into(),
+                },
+            ),
+            ("s", text("naïve 🦀")),
+            ("d32", CellValue::Temporal("1900-01-01".into())),
+            ("dt64", CellValue::Temporal("2026-12-08 10:30:00.123456789".into())),
+            ("dtz", CellValue::Temporal("2026-12-08 19:30:00".into())),
+            ("uid", text("61f0c404-5cb3-11e7-907b-a6006ad3dba0")),
+            ("ip4", text("127.0.0.1")),
+            ("ip6", text("2001:db8::1")),
+            ("en", text("b'")),
+            ("arr", text("[NULL,'a']")),
+            ("mp", text("{'a':1}")),
+            ("tp", text("(1,'x')")),
+            ("lcn", CellValue::Null),
+            ("nd", CellValue::Null),
+            ("sagg", big("9007199254740993")),
+        ];
+        for (col, cell) in want {
+            assert_eq!(column(&rs, col), vec![cell], "{col}");
+        }
+        assert!(
+            matches!(column(&rs, "agg")[0], CellValue::Bytes { .. }),
+            "{:?}",
+            column(&rs, "agg")
+        );
+        drop_db(&c, &db).await;
+    }
+}
+
+/// `f`: rows 1..=4 with typed values; a filter's `id`s, sorted.
+async fn ids(s: &ClickHouseSession, i: &TableInfo, filters: Vec<Filter>) -> Vec<CellValue> {
+    let rs = page(s, i, filters, Some(("id", SortDir::Asc))).await;
+    column(&rs, "id")
+}
+
+#[tokio::test]
+async fn filters_bind_typed_parameters() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = unique("tmx_ch");
+        run(&c, &format!("CREATE DATABASE {db}")).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {db}.f (id UInt8, big UInt64, at DateTime64(3), \
+                 lc LowCardinality(Nullable(String)), en Enum8('x' = 1, 'y' = 2), \
+                 dec Decimal(18, 4)) ENGINE = MergeTree ORDER BY id"
+            ),
+        )
+        .await;
+        run(
+            &c,
+            &format!(
+                "INSERT INTO {db}.f VALUES \
+                 (1, 9007199254740993, '2026-01-01 00:00:00.001', 'Alpha', 'x', 1.5), \
+                 (2, 9007199254740994, '2026-01-01 00:00:00.002', NULL, 'y', 2.25), \
+                 (3, 9007199254740995, '2026-01-01 00:00:00.003', 'beta', 'x', 3.0001), \
+                 (4, 18446744073709551615, '2026-06-01 12:00:00.000', 'gamma', 'y', -4)"
+            ),
+        )
+        .await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "f").await;
+        use FilterOp::*;
+        let cases: Vec<(Filter, Vec<i64>)> = vec![
+            (filter(Some("big"), Eq, &["9007199254740994"]), vec![2]),
+            (filter(Some("big"), Neq, &["9007199254740994"]), vec![1, 3, 4]),
+            (filter(Some("big"), Gt, &["9007199254740994"]), vec![3, 4]),
+            (filter(Some("big"), Gte, &["9007199254740994"]), vec![2, 3, 4]),
+            (filter(Some("big"), Lt, &["9007199254740994"]), vec![1]),
+            (filter(Some("big"), Lte, &["9007199254740994"]), vec![1, 2]),
+            (filter(Some("big"), In, &["9007199254740993", "18446744073709551615"]), vec![1, 4]),
+            (filter(Some("big"), NotIn, &["9007199254740993", "18446744073709551615"]), vec![2, 3]),
+            (filter(Some("big"), Between, &["9007199254740994", "9007199254740995"]), vec![2, 3]),
+            (filter(Some("big"), NotBetween, &["9007199254740994", "9007199254740995"]), vec![1, 4]),
+            (filter(Some("at"), Eq, &["2026-01-01 00:00:00.002"]), vec![2]),
+            (
+                filter(Some("at"), Between, &["2026-01-01 00:00:00.002", "2026-01-01 00:00:00.003"]),
+                vec![2, 3],
+            ),
+            (filter(Some("at"), Gt, &["2026-01-01 00:00:00.003"]), vec![4]),
+            (filter(Some("lc"), Eq, &["beta"]), vec![3]),
+            (filter(Some("lc"), IsNull, &[]), vec![2]),
+            (filter(Some("lc"), IsNotNull, &[]), vec![1, 3, 4]),
+            (filter(Some("lc"), Like, &["%a"]), vec![1, 3, 4]),
+            (filter(Some("lc"), NotLike, &["%a"]), vec![]),
+            (filter(Some("lc"), Ilike, &["alp%"]), vec![1]),
+            (filter(Some("lc"), Contains, &["et"]), vec![3]),
+            (filter(Some("lc"), NotContains, &["et"]), vec![1, 4]),
+            (filter(Some("en"), Eq, &["y"]), vec![2, 4]),
+            (filter(Some("en"), In, &["x"]), vec![1, 3]),
+            (filter(Some("dec"), Eq, &["2.25"]), vec![2]),
+            (filter(Some("dec"), Gt, &["3"]), vec![3]),
+            (filter(Some("dec"), Lt, &["0"]), vec![4]),
+        ];
+        for (f, want) in cases {
+            let got = ids(&s, &i, vec![f.clone()]).await;
+            assert_eq!(got, ints(&want), "{f:?}");
+        }
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn contains_escapes_like_metacharacters() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = unique("tmx_ch");
+        run(&c, &format!("CREATE DATABASE {db}")).await;
+        run(&c, &format!("CREATE TABLE {db}.l (id UInt8, t String) ENGINE = MergeTree ORDER BY id")).await;
+        run(
+            &c,
+            &format!(
+                "INSERT INTO {db}.l VALUES (1, 'sale 50% off'), (2, 'sale 500 off'), \
+                 (3, 'a_b'), (4, 'axb'), (5, 'c\\\\d'), (6, 'cd')"
+            ),
+        )
+        .await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "l").await;
+        for (needle, want) in [("50%", vec![1]), ("a_b", vec![3]), ("c\\d", vec![5])] {
+            let got = ids(&s, &i, vec![filter(Some("t"), FilterOp::Contains, &[needle])]).await;
+            assert_eq!(got, ints(&want), "column {needle}");
+            let got = ids(&s, &i, vec![filter(None, FilterOp::Contains, &[needle])]).await;
+            assert_eq!(got, ints(&want), "any column {needle}");
+        }
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn any_column_contains_skips_aggregate_states() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = unique("tmx_ch");
+        run(&c, &format!("CREATE DATABASE {db}")).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {db}.a (id UInt8, n UInt64, t Nullable(String), \
+                 s AggregateFunction(uniq, UInt64)) ENGINE = AggregatingMergeTree ORDER BY id"
+            ),
+        )
+        .await;
+        run(
+            &c,
+            &format!(
+                "INSERT INTO {db}.a SELECT number + 1, number * 11, \
+                 if(number = 1, NULL, concat('row', toString(number))), uniqState(number) \
+                 FROM numbers(3) GROUP BY number"
+            ),
+        )
+        .await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "a").await;
+        assert!(i.column("s").unwrap().binary);
+        // A number matched as text, a string, and NULLs let through by "does not contain".
+        let got = ids(&s, &i, vec![filter(None, FilterOp::Contains, &["22"])]).await;
+        assert_eq!(got, ints(&[3]));
+        let got = ids(&s, &i, vec![filter(None, FilterOp::Contains, &["row0"])]).await;
+        assert_eq!(got, ints(&[1]));
+        let got = ids(&s, &i, vec![filter(None, FilterOp::NotContains, &["row"])]).await;
+        assert_eq!(got, ints(&[2]));
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn odd_identifiers_round_trip() {
+    let odd = "we`ird\\ 'q\" 🦀";
+    let quoted = |s: &str| format!("`{}`", s.replace('\\', "\\\\").replace('`', "\\`"));
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = format!("{} {odd}", unique("tmx_ch"));
+        let table = format!("t {odd}");
+        let col = format!("c {odd}");
+        run(&c, &format!("CREATE DATABASE {}", quoted(&db))).await;
+        run(
+            &c,
+            &format!(
+                "CREATE TABLE {}.{} (id UInt8, {} String, \
+                 INDEX {} {} TYPE set(10) GRANULARITY 1) ENGINE = MergeTree ORDER BY (id, {})",
+                quoted(&db),
+                quoted(&table),
+                quoted(&col),
+                quoted(&format!("ix {odd}")),
+                quoted(&col),
+                quoted(&col)
+            ),
+        )
+        .await;
+        run(
+            &c,
+            &format!(
+                "INSERT INTO {}.{} VALUES (2, 'b'), (1, 'a'), (3, 'c')",
+                quoted(&db),
+                quoted(&table)
+            ),
+        )
+        .await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, &table).await;
+        let names: Vec<&str> = i.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", col.as_str()]);
+        assert_eq!(i.order_key, ["id".to_string(), col.clone()]);
+        assert_eq!(i.indexes[0].columns, ["id".to_string(), col.clone()]);
+        assert_eq!(i.indexes[1].name, format!("ix {odd}"));
+        let rs = page(&s, &i, Vec::new(), None).await;
+        assert_eq!(column(&rs, "id"), ints(&[1, 2, 3]));
+        let rs = page(&s, &i, Vec::new(), Some((col.as_str(), SortDir::Desc))).await;
+        assert_eq!(column(&rs, "id"), ints(&[3, 2, 1]));
+        assert_eq!(ids(&s, &i, vec![filter(Some(&col), FilterOp::Eq, &["b"])]).await, ints(&[2]));
+        let ddl = s.table_ddl(&obj(&db, &table)).await.unwrap();
+        assert!(ddl.starts_with("CREATE TABLE "), "{ddl}");
+        assert!(ddl.contains("🦀"), "{ddl}");
+        assert!(s.table_identity(&obj(&db, &table)).await.unwrap().is_some());
+        drop_db(&c, &quoted(&db)).await;
+    }
+}
+
+#[tokio::test]
+async fn filtered_count_capped() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        let i = info(&s, &db, "events").await;
+        let f = vec![filter(Some("id"), FilterOp::Gte, &["1"])];
+        for (cap, want) in [(10, RowCount::Exact(4)), (4, RowCount::Estimate(3)), (3, RowCount::Estimate(2))] {
+            let stmt =
+                build_filtered_count(Dialect::ClickHouse, &i, &f, FilterCombine::And, cap).unwrap();
+            let rs = s.query(&stmt).await.unwrap();
+            assert_eq!(read_count(&rs, cap).unwrap(), want, "cap {cap}");
+        }
+        drop_db(&c, &db).await;
+    }
+}
+
+/// The `readonly = 1` reader reads structure, DDL and pages (no setting sent).
+#[tokio::test]
+async fn readonly_user_reads_structure_and_pages() {
+    let url = clickhouse_urls().into_iter().next().unwrap();
+    let c = admin(&url);
+    let table = unique("tmx_ch");
+    run(
+        &c,
+        &format!(
+            "CREATE TABLE tablemax_test.{table} (id UInt64, t String, \
+             INDEX ix t TYPE set(10) GRANULARITY 1) ENGINE = MergeTree ORDER BY id"
+        ),
+    )
+    .await;
+    run(&c, &format!("INSERT INTO tablemax_test.{table} VALUES (2, 'b'), (1, 'a')")).await;
+    let s = connect(&clickhouse_reader_url()).await;
+    assert_eq!(s.server_readonly(), 1);
+    let i = info(&s, "tablemax_test", &table).await;
+    assert_eq!(i.order_key, ["id"]);
+    // `system.data_skipping_indices` needs a grant the reader does not have: the primary
+    // index only.
+    let ix: Vec<&str> = i.indexes.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(ix, ["primary key"]);
+    assert!(i.identity.is_some());
+    let rs = page(&s, &i, vec![filter(Some("id"), FilterOp::Gte, &["1"])], None).await;
+    assert_eq!(column(&rs, "id"), ints(&[1, 2]));
+    let ddl = s.table_ddl(&obj("tablemax_test", &table)).await.unwrap();
+    assert!(ddl.starts_with("CREATE TABLE"), "{ddl}");
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}

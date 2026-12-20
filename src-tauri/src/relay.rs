@@ -94,6 +94,8 @@ const ACCEPT_RETRY_FIRST: Duration = Duration::from_millis(50);
 #[derive(Debug, Default)]
 pub struct AcceptRetry {
     failures: u32,
+    /// The last lasting failure since the last accepted connection.
+    last: Option<io::Error>,
 }
 
 /// What to do after a failed `accept`.
@@ -111,6 +113,13 @@ impl AcceptRetry {
     /// After a connection was accepted.
     pub fn accepted(&mut self) {
         self.failures = 0;
+        self.last = None;
+    }
+
+    /// Why `accept` last failed for a reason that concerns the listener, when no
+    /// connection was accepted since: what a driver still waiting is told.
+    pub fn reason(&self) -> Option<&io::Error> {
+        self.last.as_ref()
     }
 
     /// After `accept` failed with `e`.
@@ -119,6 +128,7 @@ impl AcceptRetry {
             return AcceptNext::Now;
         }
         self.failures += 1;
+        self.last = Some(io::Error::new(e.kind(), e.to_string()));
         if self.failures >= MAX_ACCEPT_FAILURES {
             return AcceptNext::GiveUp;
         }
@@ -396,8 +406,6 @@ async fn relay_one(
         }
     };
     let mut retry = AcceptRetry::default();
-    // Why the last accept failed: the driver's connection may be the one left queued.
-    let mut last_failure = None;
     // The driver's connection: the first one whose other end this process holds.
     let mut sock = loop {
         let accepted = tokio::select! {
@@ -409,8 +417,10 @@ async fn relay_one(
             // Nobody of this process came in time (the drivers give up after the same
             // delay): nothing will be forwarded any more.
             _ = &mut waited => {
-                if let Some(e) = last_failure {
-                    record(&failure, cannot_accept(&e));
+                // Why the last accept failed: the driver's connection may be the one
+                // left queued.
+                if let Some(e) = retry.reason() {
+                    record(&failure, cannot_accept(e));
                 }
                 return hold(listener, cancelled).await;
             }
@@ -422,14 +432,13 @@ async fn relay_one(
             }
             Err(e) => {
                 let next = retry.failed(&e);
-                last_failure = Some(e);
                 let wait = match next {
                     // A connection that was gone before it was accepted: the next one.
                     AcceptNext::Now => continue,
                     AcceptNext::After(wait) => wait,
                     AcceptNext::GiveUp => {
-                        if let Some(e) = last_failure {
-                            record(&failure, cannot_accept(&e));
+                        if let Some(e) = retry.reason() {
+                            record(&failure, cannot_accept(e));
                         }
                         return hold(listener, cancelled).await;
                     }
@@ -947,6 +956,25 @@ mod tests {
         }
         retry.accepted();
         assert_eq!(retry.failed(&lasting), ms(50));
+    }
+
+    /// The reason shown to the driver is the last lasting failure since the last accepted
+    /// connection: a failure of one connection ("gone") says nothing about the listener,
+    /// and a success clears what came before it (#549).
+    #[test]
+    fn accept_retry_keeps_only_a_current_lasting_reason() {
+        let lasting = io::Error::from_raw_os_error(24);
+        let reset = io::Error::from(io::ErrorKind::ConnectionAborted);
+        let mut retry = AcceptRetry::default();
+        assert!(retry.reason().is_none());
+        retry.failed(&reset);
+        assert!(retry.reason().is_none(), "a connection that was gone is no reason");
+        retry.failed(&lasting);
+        assert_eq!(retry.reason().unwrap().to_string(), lasting.to_string());
+        retry.failed(&reset);
+        assert_eq!(retry.reason().unwrap().to_string(), lasting.to_string());
+        retry.accepted();
+        assert!(retry.reason().is_none(), "an accepted connection clears the reason");
     }
 
     /// The relay's forwarding fails while the driver connects: the reason is kept for

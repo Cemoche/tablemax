@@ -70,7 +70,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `REPEATABLEREAD` read of no row (`WHERE 1 = 0`), whose intent-shared table lock is held to
   the end; never a row lock, which deadlocked two commits updating that row, #951, nor a
   stronger table lock on top, which deadlocked two commits on an empty table, #949,
-  `sqlserver/apply.rs`) — and a table that is not the one the tab
+  `sqlserver/apply.rs`); ClickHouse, read only in the grid, reports one too (the table's
+  `system.tables` UUID plus its column list, no server identity: `clickhouse/meta.rs`
+  `identity_of` lists what it misses) — and a table that is not the one the tab
   read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
@@ -498,6 +500,11 @@ What these rules do not cover (say it again in a PR that touches them):
   program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
 - A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
   requests included (they share one SSH session).
+- A `relay::OneShot` that cannot accept (lasting `accept` failures, retried 50 ms to 800 ms
+  then given up) or whose driver never connects stops serving and keeps the listener
+  closed to everything until the driver drops it; the driver is told the last lasting
+  accept failure since the last connection accepted (a connection reset before it was
+  accepted is not a reason), or nothing when there was none (#549).
 - `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
   which ends every channel.
 - Windows and macOS: the check and the relay run in CI's unit tests there

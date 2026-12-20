@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Handle, Msg};
+use russh::client::{self, AuthResult, DisconnectReason, Handle, Msg};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect};
@@ -140,6 +140,8 @@ struct TunnelHandler {
     known_hosts: HostKeyCheck,
     accept_fingerprint: Option<String>,
     refusal: Arc<Mutex<Option<AppError>>>,
+    /// Set when the server's disconnect message is about authentication failures.
+    auth_refused: Arc<AtomicBool>,
 }
 
 /// `host:port` as the host-key prompt shows it (`[v6]:port` for an IPv6 address).
@@ -207,6 +209,27 @@ impl client::Handler for TunnelHandler {
                 *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
                 Ok(false)
             }
+        }
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                // The server's text is only matched, never shown.
+                let about_auth = matches!(info.reason_code, Disconnect::NoMoreAuthMethodsAvailable)
+                    || info
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("too many authentication");
+                if about_auth {
+                    self.auth_refused.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            DisconnectReason::Error(e) => Err(e),
         }
     }
 }
@@ -629,6 +652,7 @@ async fn authenticate(
     target: &SshTarget,
     creds: Credentials,
     agent_signing: &AtomicBool,
+    auth_refused: &AtomicBool,
 ) -> AppResult<()> {
     let user = target.user.as_str();
     let success = match creds {
@@ -650,7 +674,7 @@ async fn authenticate(
                 .success()
         }
         Credentials::Agent { agent, bound } => {
-            return agent_auth(h, target, agent, bound, agent_signing).await;
+            return agent_auth(h, target, agent, bound, agent_signing, auth_refused).await;
         }
     };
     if success {
@@ -685,9 +709,13 @@ async fn agent_auth(
     mut agent: DynAgent,
     bound: Duration,
     agent_signing: &AtomicBool,
+    auth_refused: &AtomicBool,
 ) -> AppResult<()> {
-    let identities = tokio::time::timeout(bound, agent.request_identities())
-        .await
+    // The handshake's deadline must name the agent here too, not the server (#549).
+    agent_signing.store(true, Ordering::SeqCst);
+    let identities = tokio::time::timeout(bound, agent.request_identities()).await;
+    agent_signing.store(false, Ordering::SeqCst);
+    let identities = identities
         .map_err(|_| auth_err(AGENT_SILENT))?
         .map_err(|_| auth_err("ssh agent not available"))?;
     let (keys, held) = agent_keys(identities);
@@ -710,10 +738,7 @@ async fn agent_auth(
         if h.is_closed() {
             // OpenSSH closes after `MaxAuthTries` failures, russh after
             // `max_auth_attempts`: any more keys would not be looked at.
-            return Err(auth_err(&format!(
-                "ssh authentication failed: too many authentication failures (the SSH server \
-                 closed the connection after {offered} of the agent's keys)"
-            )));
+            return Err(session_ended(h, target, auth_refused).await);
         }
     }
     Err(if offered == 0 {
@@ -731,6 +756,31 @@ async fn agent_auth(
     } else {
         auth_err("ssh authentication failed")
     })
+}
+
+/// The error of a session that ended while the agent's keys were offered: the server's
+/// disconnect message about authentication failures ("too many", Auth), or any other end
+/// (a crash, a network drop: Connection). The key count is not given: how many the server
+/// looked at depends on timing (#549).
+async fn session_ended(
+    h: &mut Handle<TunnelHandler>,
+    target: &SshTarget,
+    auth_refused: &AtomicBool,
+) -> AppError {
+    // The handler sees the disconnect message when the session task ends, a moment after
+    // the handle reports it closed.
+    let _ = tokio::time::timeout(Duration::from_secs(1), &mut *h).await;
+    if auth_refused.load(Ordering::SeqCst) {
+        auth_err(
+            "ssh authentication failed: too many authentication failures (the SSH server \
+             closed the connection while the agent's keys were being offered)",
+        )
+    } else {
+        ssh_err(
+            target,
+            "the SSH server closed the connection during authentication",
+        )
+    }
 }
 
 /// How the server and the agent took one key.
@@ -1019,12 +1069,14 @@ async fn establish(
             .map_err(|reason| AppError::new(ErrorKind::Invalid, reason))?;
     }
     let refusal = Arc::new(Mutex::new(None));
+    let auth_refused = Arc::new(AtomicBool::new(false));
     let handler = TunnelHandler {
         host: target.host.clone(),
         port: target.port,
         known_hosts: check,
         accept_fingerprint: policy.accept_fingerprint.clone(),
         refusal: refusal.clone(),
+        auth_refused: auth_refused.clone(),
     };
     let config = Arc::new(client::Config {
         preferred: russh::Preferred {
@@ -1038,7 +1090,15 @@ async fn establish(
         ..Default::default()
     });
     let agent_signing = AtomicBool::new(false);
-    let opening = handshake(target, creds, config, handler, &refusal, &agent_signing);
+    let opening = handshake(
+        target,
+        creds,
+        config,
+        handler,
+        &refusal,
+        &agent_signing,
+        &auth_refused,
+    );
     match tokio::time::timeout(deadline, opening).await {
         Ok(opened) => opened,
         Err(_) if agent_signing.load(Ordering::SeqCst) => Err(auth_err(AGENT_SILENT)),
@@ -1054,6 +1114,7 @@ async fn handshake(
     handler: TunnelHandler,
     refusal: &Mutex<Option<AppError>>,
     agent_signing: &AtomicBool,
+    auth_refused: &AtomicBool,
 ) -> AppResult<Handle<TunnelHandler>> {
     let tcp = TcpStream::connect((target.host.as_str(), target.port))
         .await
@@ -1067,7 +1128,7 @@ async fn handshake(
             return Err(refused.unwrap_or_else(|| ssh_err(target, e)));
         }
     };
-    if let Err(e) = authenticate(&mut session, target, creds, agent_signing).await {
+    if let Err(e) = authenticate(&mut session, target, creds, agent_signing, auth_refused).await {
         let _ = session
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
@@ -2020,6 +2081,9 @@ mod tests {
         keys: Vec<PublicKey>,
         password: Option<&'static str>,
         stall: bool,
+        /// Ends the session at the first public key offered, with no disconnect message
+        /// (a crash, a network drop).
+        hang_up: bool,
         seen: Arc<Mutex<Seen>>,
     }
 
@@ -2056,6 +2120,9 @@ mod tests {
             offer: russh::server::PublicKeyOffer<'_>,
         ) -> Result<Auth, Self::Error> {
             self.seen.lock().unwrap().offered += 1;
+            if self.hang_up {
+                return Err(russh::Error::Inconsistent);
+            }
             let accepted = self.keys.contains(offer.public_key);
             Ok(self.answer("publickey", accepted).await)
         }
@@ -2310,10 +2377,58 @@ mod tests {
         assert_eq!(
             auth_message(res),
             "ssh authentication failed: too many authentication failures (the SSH server \
-             closed the connection after 4 of the agent's keys)"
+             closed the connection while the agent's keys were being offered)"
         );
         assert!(started.elapsed() < Duration::from_secs(5), "no hang");
         assert_eq!(server.seen().offered, 3, "nothing offered after the limit");
+    }
+
+    /// A session that ends during the agent's authentication without a word about
+    /// failures (a crash, a network drop) is the connection's, not "too many failures"
+    /// (#549).
+    #[tokio::test]
+    async fn a_session_that_just_ends_is_a_connection_error() {
+        let agent = fake_agent(vec![(ed25519(), Signs::Yes), (ed25519(), Signs::Yes)]).await;
+        let server = TestServer {
+            hang_up: true,
+            ..Default::default()
+        };
+        let (addr, host_key) = ssh_server(server, 0).await;
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials::Agent {
+            agent,
+            bound: AGENT_REQUEST_TIMEOUT,
+        };
+        let e = establish(
+            &target_at(addr, SshAuthMaterial::Agent),
+            creds,
+            &policy(&dir, addr, Some(&host_key)),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .err()
+        .expect("the session ended");
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert!(
+            !e.message.contains("too many authentication failures"),
+            "{}",
+            e.message
+        );
+    }
+
+    /// An agent that never lists its keys, with the request bound longer than the
+    /// handshake deadline: the deadline still names the agent, not the server (#549).
+    #[tokio::test]
+    async fn a_silent_identities_request_is_named_at_the_deadline() {
+        let (res, _) = agent_login_with(
+            raw_agent(None),
+            &[],
+            0,
+            AGENT_REQUEST_TIMEOUT,
+            Duration::from_millis(800),
+        )
+        .await;
+        assert_eq!(auth_message(res), "ssh agent did not answer in time");
     }
 
     #[tokio::test]

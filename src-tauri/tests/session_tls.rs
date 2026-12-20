@@ -5,7 +5,8 @@
 //! the SSL request; MySQL / MariaDB: clears `CLIENT_SSL` in the greeting) and then relays
 //! the rest as is. Each state is checked against what the server itself sees
 //! (`pg_stat_ssl`, `Ssl_cipher`), directly and through a route of ours (the code path of
-//! an SSH tunnel).
+//! an SSH tunnel). Redis (#709) has no TLS negotiation: its state follows the mode, and its
+//! "server without TLS" is the plain port of the same server.
 
 mod common;
 
@@ -14,16 +15,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{mysql_urls, params_from_url, pg_urls, ssl};
+use common::{mysql_urls, params_from_url, pg_urls, redis_params, redis_tls_url, redis_urls, ssl};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::tls::{SslMode, TlsState};
-use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
+use tablemax_lib::driver::{self, ConnectParams, DriverKind, Session};
+use tablemax_lib::flags::AppFlags;
 use tablemax_lib::error::ErrorKind;
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
-use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
+use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, RedisSettings};
 use tablemax_lib::traffic::Traffic;
 use tablemax_lib::value::CellValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +35,9 @@ use tokio::net::{TcpListener, TcpStream};
 enum Refuse {
     Postgres,
     MySql,
+    /// Redis cannot refuse TLS inside its protocol: "refusing" relays to the plain port
+    /// `plain` of the same server instead.
+    Redis { plain: u16 },
 }
 
 /// A proxy to `upstream` that refuses TLS to every client, then relays both ways.
@@ -48,10 +53,15 @@ async fn no_tls_proxy(upstream: SocketAddr, refuse: Refuse) -> SocketAddr {
 }
 
 async fn relay_without_tls(mut client: TcpStream, upstream: SocketAddr, refuse: Refuse) {
-    let Ok(mut server) = TcpStream::connect(upstream).await else {
+    let target = match refuse {
+        Refuse::Redis { plain } => SocketAddr::from(([127, 0, 0, 1], plain)),
+        Refuse::Postgres | Refuse::MySql => upstream,
+    };
+    let Ok(mut server) = TcpStream::connect(target).await else {
         return;
     };
     match refuse {
+        Refuse::Redis { .. } => {}
         Refuse::Postgres => {
             // The SSLRequest: length 8, code 80877103.
             let mut request = [0u8; 8];
@@ -282,7 +292,8 @@ async fn workspace_through(
             system: None,
             app: dir.path().join("known_hosts"),
         },
-    );
+    )
+    .with_flags(redis_flags());
     let cfg = ConnectionConfig {
         id: String::new(),
         name: "tls".into(),
@@ -300,7 +311,7 @@ async fn workspace_through(
         ssh: None,
         safe_mode: None,
         mongo: None,
-        redis: None,
+        redis: (p.kind == DriverKind::Redis).then(RedisSettings::default),
     };
     let saved = mgr
         .save_connection(cfg, p.password.clone(), None)
@@ -377,6 +388,7 @@ async fn prefer_session_never_goes_on_in_clear_text_silently() {
         let tls = match kind {
             Refuse::Postgres => pg_server_sees_tls(&browse).await,
             Refuse::MySql => my_server_sees_tls(&browse).await,
+            Refuse::Redis { .. } => unreachable!("Redis is not in servers()"),
         };
         assert!(!tls, "{what}");
         // Now recorded as clear text: later connections may be what they get.
@@ -673,5 +685,88 @@ async fn mysql_kill_of_an_encrypted_prefer_session_refuses_clear_text() {
             ran.unwrap_or_else(|e| panic!("{what}: {e:?}"));
             s.close().await.unwrap();
         }
+    }
+}
+
+// ---- #709: Redis ----
+
+/// The experimental engine on, as in a build with `TABLEMAX_EXPERIMENTAL=redis`.
+fn redis_flags() -> AppFlags {
+    AppFlags {
+        redis: true,
+        ..AppFlags::default()
+    }
+}
+
+fn redis(mode: SslMode, host: &str, ca: Option<&str>) -> ConnectParams {
+    let url = if mode == SslMode::Disable {
+        redis_urls().remove(0)
+    } else {
+        redis_tls_url()
+    };
+    let mut p = redis_params(&url);
+    p.host = host.into();
+    p.ssl = ssl(mode, ca);
+    p
+}
+
+/// Every mode Redis takes, directly and through a route of ours: the state is the stream's.
+#[tokio::test]
+async fn redis_reports_what_the_handshake_negotiated() {
+    let cases = [
+        (SslMode::Disable, "127.0.0.1", None, TlsState::Off),
+        (SslMode::Require, "127.0.0.1", None, TlsState::Unverified),
+        // The chain only: 127.0.0.1 is not in the certificate.
+        (SslMode::VerifyCa, "127.0.0.1", Some("ca.pem"), TlsState::VerifiedCa),
+        (SslMode::VerifyFull, "localhost", Some("ca.pem"), TlsState::Verified),
+    ];
+    for (mode, host, ca, want) in cases {
+        for route in [false, true] {
+            let what = format!("{mode:?}, routed {route}");
+            let s = driver::connect_with(&routed(redis(mode, host, ca), route), redis_flags())
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {}", e.message));
+            assert_eq!(s.base().tls_state(), want, "{what}");
+            s.base().close().await.unwrap();
+        }
+    }
+}
+
+/// A Redis workspace opened over TLS reports it (so #641 pins it), and a rebuild of its
+/// browse connection against a server that no longer speaks TLS (the plain port behind the
+/// same address) is refused, as is Reconnect: never a clear-text connection under a
+/// workspace that shows an encrypted one.
+#[tokio::test]
+async fn redis_tls_workspace_never_rebuilds_in_clear_text() {
+    let plain = redis_params(&redis_urls().remove(0)).port;
+    let cases = [
+        (SslMode::Require, "127.0.0.1", None, TlsState::Unverified),
+        (SslMode::VerifyFull, "localhost", Some("ca.pem"), TlsState::Verified),
+    ];
+    for (mode, host, ca, want) in cases {
+        let what = format!("{mode:?}");
+        let p = redis(mode, host, ca);
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Switchable::start(upstream(&p), Refuse::Redis { plain }).await;
+        let (mgr, id, opened) = workspace_through(&p, &proxy, &dir).await;
+        assert_eq!(opened, want, "{what}");
+
+        proxy.refuse_tls(true);
+        let old = mgr.browse_any(&id).await.unwrap();
+        proxy.cut();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !old.base().is_lost() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}: browse never lost");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rebuilt = tokio::time::timeout(Duration::from_secs(30), mgr.browse_any(&id))
+            .await
+            .expect("the rebuild never ended");
+        assert!(rebuilt.is_err(), "{what}: a clear-text browse connection was opened");
+        let again = tokio::time::timeout(Duration::from_secs(30), mgr.reconnect_workspace(&id))
+            .await
+            .expect("the reconnect never ended");
+        assert!(again.is_err(), "{what}: Reconnect went on in clear text");
+        mgr.close_workspace(&id).await.unwrap();
     }
 }
