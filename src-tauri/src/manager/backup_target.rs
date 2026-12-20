@@ -10,6 +10,7 @@ use crate::backup::tools::parse_server;
 use crate::driver::tls::TlsState;
 use crate::driver::{self, AnySession, DriverKind};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::relay::Route;
 use crate::store::ConnectionConfig;
 
 /// Refusal of a connection that has no backup (MongoDB, Redis, SQL Server, ClickHouse).
@@ -158,6 +159,26 @@ impl SessionManager {
         self.unbind_stale_keyring(&mut r).await?;
         let opened = r.config.clone();
         self.resolve_password(&opened, r.password.take()).await
+    }
+
+    /// How a backup through SSH reaches the server (#316): the workspace's server as seen
+    /// from the SSH server, through its live tunnel, revived (with the secret the workspace
+    /// holds, else the keyring while it still follows the connection) when it died, like a
+    /// new connection of the workspace. Bytes are counted into the workspace's traffic.
+    /// Without SSH, the direct route (the job does not use it: the tool dials the server).
+    pub async fn backup_route(&self, workspace_id: &str) -> AppResult<Route> {
+        let mut r = self.reconnect_material(workspace_id)?;
+        self.unbind_stale_keyring(&mut r).await?;
+        let opened = r.config.clone();
+        let tunnel = self
+            .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret.take(), &r.traffic)
+            .await?;
+        Ok(Route {
+            host: opened.host,
+            port: opened.port,
+            traffic: r.traffic,
+            tunnel,
+        })
     }
 
     /// Puts a workspace with the given browse connection in the state, as if it had been

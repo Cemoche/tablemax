@@ -161,7 +161,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
-  (`OneShot`); `peer.rs` — whether a loopback connection comes from this process;
+  (`OneShot`), and the relay of an external program the app starts (`ToolRelay`: a backup's
+  dump tool through SSH, #316); `peer.rs` — whether a loopback connection comes from this
+  process (`is_this_process`) or from a given started process (`is_process`, by its pid);
   `traffic.rs` — byte counters of a workspace.
 - `import/` — connection import from other tools' exports (`tableplus.rs`, `rncryptor.rs`);
   parsed secrets stay in memory in the backend only.
@@ -504,8 +506,12 @@ network behind the SSH server). So:
   that outlives the connection attempt.
 - A driver that dials whenever it wants (MongoDB) goes through `ssh::socks`, which also
   asks every connection for a secret of this process.
-- Every such listener serves a connection only after `peer::is_this_process` said its
-  other end is a socket of this process, drops the others unread and fails closed when
+- An external program the app starts (a backup's dump tool through SSH) gets a
+  `relay::ToolRelay` for its job: bound before it starts, accepting nothing until its pid is
+  known, dropped as soon as it exited.
+- Every such listener serves a connection only after `peer::is_this_process` (for a
+  `ToolRelay`, `peer::is_process` with the tool's pid: this process itself is refused) said
+  its other end is a socket of that process, drops the others unread and fails closed when
   the check cannot be made.
 - Bind such a listener with `TcpSocket` (no `SO_REUSEADDR`), never `TcpListener::bind`.
 
@@ -519,7 +525,16 @@ What these rules do not cover (say it again in a PR that touches them):
   could keep its socket inside the app's descriptor table and pass the check on a MySQL
   relay if it also wins the race for the port (not demonstrated; it cannot be done from
   another user; the robust fix is a MySQL driver that accepts a stream). An external
-  program (`pg_dump`, a helper process) can therefore not use these listeners as they are.
+  program (`pg_dump`, a helper process) can therefore not use these listeners: it gets a
+  `ToolRelay`, checked against its own pid.
+- A backup through SSH keeps its `ToolRelay`'s port open for the whole dump (minutes), not
+  the seconds of a `OneShot`: more time to probe it or keep its queue full. The check names
+  the tool's process: whoever can act inside it (its own user, who can debug it) can use the
+  relay. The tool must connect itself: a wrapper that starts it as another process is
+  refused (`relay::NOT_THE_TOOL`). Linux reads the tool's descriptors in `/proc/<pid>/fd`
+  (a set-uid tool or a `/proc` that hides them: refused, closed). Between the tool's exit
+  (reaped by `wait`) and the relay's drop its pid could in theory name a new process
+  (Linux, macOS; Windows keeps it while the app holds the process handle).
 - A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
   requests included (they share one SSH session).
 - A `relay::OneShot` that cannot accept (lasting `accept` failures, retried 50 ms to 800 ms
@@ -529,8 +544,10 @@ What these rules do not cover (say it again in a PR that touches them):
   accepted is not a reason), or nothing when there was none (#549).
 - `SshTunnel::close()` aborts no forwarding task: it relies on the SSH session ending,
   which ends every channel.
-- Windows and macOS: the check and the relay run in CI's unit tests there
-  (`peer::tests`, `relay::tests`); a real driver never went through sshd there. On
+- Windows and macOS: the check and the relays run in CI's unit tests there
+  (`peer::tests`, `relay::tests`, the pid check included); a real driver or dump tool never
+  went through sshd there. macOS reads the tool's sockets with `proc_pidfdinfo`, through
+  `struct socket_fdinfo` offsets written by hand in `peer.rs` (the libc crate lacks it). On
   Windows the listeners are not bound with `SO_EXCLUSIVEADDRUSE`.
 - A program that keeps connecting to such a port slows the driver's connection down.
 

@@ -29,7 +29,7 @@ pub const TUNNEL_PORT_PLACEHOLDER: &str = "<tunnel port>";
 
 /// The relay address given to `args` for a preview through SSH: loopback, port 0 (replaced
 /// by [`TUNNEL_PORT_PLACEHOLDER`] in the shown command).
-const PREVIEW_RELAY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+pub(super) const PREVIEW_RELAY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 /// The preview of `req` on `workspace_id`: the request checked for the engine, the target
 /// (no keyring read), the last scan (the first call scans), the tool chosen, the arguments
