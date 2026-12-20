@@ -817,7 +817,7 @@ list, `FINAL`, dedicated sidebar sections for materialized views and dictionarie
 HTTP paths and proxies, clusters, JWT and certificate authentication (step 4); the native
 protocol, never. Row edits, boards, diagrams, users, backup and routines are not offered. After a
 `SET` in a SQL tab every later statement of that tab asks for confirmation on a protected
-connection (#643, in review): the notes of `docs/notes/clickhouse-01-followups.md` list the
+connection (#643, #982): the notes of `docs/notes/clickhouse-01-followups.md` list the
 limits of each merged pull request.
 
 ## Import and export

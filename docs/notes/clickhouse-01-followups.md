@@ -6,7 +6,7 @@ of truth for each line; this list says why it matters for step 1 and what the us
 Merged pull requests of the step: #281 (spec and plan), #472 (test stack), #509 (driver kind,
 flag, TLS modes), #522 (types, decoder), #524, #532, #551, #558, #565 (HTTP transport), #566
 (editor lexing), #573 (safe mode), #659 (session), #896, #972 (structure, DDL, grid), #976 (SQL
-tabs), #980, #981 (export). #982 was still in review when this was written.
+tabs), #980, #981 (export), #982 (the `SET` rule).
 
 ## Known limits of step 1 (by design or by a decision of the plan)
 
@@ -70,8 +70,6 @@ tabs), #980, #981 (export). #982 was still in review when this was written.
 
 ## Open issues about the step
 
-- **#643** SET in a SQL tab changes what later statements do: fixed by PR #982 (open, in review
-  when this was written); the manual check has the lines for it.
 - **#644** make the editor's lexer tests read `tests/fixtures/clickhouse-lexer-cases.json`, check
   the corpus against the real server, widen the fuzz alphabet.
 - **#689** tell the user when the server refuses to stop a query (a specific message instead of
@@ -81,7 +79,8 @@ tabs), #980, #981 (export). #982 was still in review when this was written.
   specific; seen in the ClickHouse export tests).
 - **#8** the epic: steps 2 to 4 of the spec.
 
-Closed: #624 (classifier: aliases, long statements, lifted limits; PR #980), #894 (CI flake of
+Closed: #643 (a confirmed `SET` changes what later statements of the tab do; PR #982, the manual
+check has the lines for it), #624 (classifier: aliases, long statements, lifted limits; PR #980), #894 (CI flake of
 `wrong_port_for_the_tls_mode_says_so`, 10 s TLS limit under load),
 #896 (a plain port silent after the ClientHello is "TLS unavailable").
 
