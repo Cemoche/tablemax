@@ -965,19 +965,19 @@ impl Opening<'_> {
     /// ([`SessionManager::close_owned_by`]: that window was closed, or its page reloaded,
     /// while the connection was opening) or was cancelled ([`SessionManager::cancel_open`]),
     /// nothing is inserted and the workspace comes back to be closed, with the error the
-    /// open ends with. One lock for the check and the insertion.
-    fn settle(&self, workspace_id: &str, ws: Workspace) -> Result<(), (Workspace, AppError)> {
+    /// open ends with (`None`: handed over). One lock for the check and the insertion.
+    fn settle(&self, workspace_id: &str, ws: Workspace) -> Option<(Workspace, AppError)> {
         let mut st = self.mgr.state();
         let Some(claim) = st.opening.get(&self.claim) else {
-            return Err((ws, AppError::new(ErrorKind::Cancelled, WINDOW_CLOSED)));
+            return Some((ws, AppError::new(ErrorKind::Cancelled, WINDOW_CLOSED)));
         };
         if *claim.cancel.borrow() {
-            return Err((ws, AppError::new(ErrorKind::Cancelled, OPEN_CANCELLED)));
+            return Some((ws, AppError::new(ErrorKind::Cancelled, OPEN_CANCELLED)));
         }
         let owner = claim.owner.clone();
         st.owners.insert(workspace_id.to_string(), owner);
         st.workspaces.insert(workspace_id.to_string(), ws);
-        Ok(())
+        None
     }
 
     /// Resolves once the open is cancelled ([`SessionManager::cancel_open`]); never when it
@@ -2213,7 +2213,7 @@ impl SessionManager {
             target: store::target_id(&config),
         };
         let tls = info.security.tls;
-        let settled = opening.settle(
+        let unclaimed = opening.settle(
             &info.workspace_id,
             Workspace {
                 config,
@@ -2240,7 +2240,7 @@ impl SessionManager {
                 tls,
             },
         );
-        if let Err((ws, e)) = settled {
+        if let Some((ws, e)) = unclaimed {
             // Its window went away, or the open was cancelled, while it connected: nobody
             // would ever close it.
             let _ = self.close_taken(&info.workspace_id, ws, Vec::new()).await;
