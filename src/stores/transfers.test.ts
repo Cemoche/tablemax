@@ -188,6 +188,39 @@ test("a second started with the same job id changes nothing", () => {
   expect(get()?.title).toBe("Export orders");
 });
 
+test("progress_step_and_final_log_are_kept", () => {
+  const s = useTransfers.getState();
+  s.started({ workspaceId: "w1", kind: "backup", title: "Back up shop" }, start("b1"));
+  expect(get("b1")).toMatchObject({ kind: "backup", step: null, log: [] });
+  s.applyEvent("b1", { event: "progress", data: { rows: 0, bytes: 4096, totalBytes: null, step: "Dumping" } });
+  flush();
+  expect(get("b1")).toMatchObject({ bytes: 4096, step: "Dumping" });
+  // A new step starts its own count (the gzip phase reads the dump again from 0): kept, even
+  // though its bytes are fewer.
+  s.applyEvent("b1", { event: "progress", data: { rows: 0, bytes: 100, totalBytes: 8192, step: "Compressing" } });
+  flush();
+  expect(get("b1")).toMatchObject({ bytes: 100, totalBytes: 8192, step: "Compressing" });
+  // Within one step, an older count is still dropped.
+  s.applyEvent("b1", { event: "progress", data: { rows: 0, bytes: 50, totalBytes: 8192, step: "Compressing" } });
+  flush();
+  expect(get("b1")?.bytes).toBe(100);
+  s.applyEvent("b1", { event: "finished", data: { rows: 0, bytes: 2048, notes: ["older tool"], log: ["l1", "l2"] } });
+  expect(get("b1")).toMatchObject({ status: "finished", bytes: 2048, notes: ["older tool"], log: ["l1", "l2"] });
+
+  s.started({ workspaceId: "w1", kind: "backup", title: "Back up shop" }, start("b2"));
+  s.applyEvent("b2", {
+    event: "failed",
+    data: { rows: 0, line: null, error: { kind: "auth", message: "password refused" }, log: ["denied"] },
+  });
+  expect(get("b2")).toMatchObject({ status: "failed", log: ["denied"], error: { kind: "auth" } });
+  // Export and import events carry no step or log: the transfer keeps its defaults.
+  s.started(meta, start("e1"));
+  s.applyEvent("e1", progress(10));
+  flush();
+  s.applyEvent("e1", { event: "finished", data: { rows: 10, bytes: 100, notes: [] } });
+  expect(get("e1")).toMatchObject({ step: null, log: [] });
+});
+
 test("export_dialog_request_opens_replaces_and_closes", () => {
   const object = { schema: "public", name: "orders" };
   const req = {

@@ -13,7 +13,8 @@
     "boards": false,
     "diagrams": true,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "mySql": {
     "keyValue": false,
@@ -29,7 +30,8 @@
     "boards": false,
     "diagrams": true,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "mariaDb": {
     "keyValue": false,
@@ -45,7 +47,8 @@
     "boards": false,
     "diagrams": true,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "sqlite": {
     "keyValue": false,
@@ -61,7 +64,8 @@
     "boards": false,
     "diagrams": true,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "sqlServer": {
     "keyValue": false,
@@ -77,7 +81,8 @@
     "boards": false,
     "diagrams": false,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "clickHouse": {
     "keyValue": false,
@@ -93,7 +98,8 @@
     "boards": false,
     "diagrams": false,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "mongoDb": {
     "keyValue": false,
@@ -109,7 +115,8 @@
     "boards": false,
     "diagrams": false,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   },
   "redis": {
     "keyValue": true,
@@ -125,6 +132,7 @@
     "boards": false,
     "diagrams": false,
     "users": false,
-    "processes": false
+    "processes": false,
+    "backup": false
   }
 }

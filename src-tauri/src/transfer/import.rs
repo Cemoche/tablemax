@@ -1034,10 +1034,13 @@ fn failure_event(f: BulkFailure) -> TransferEvent {
         error.message = format!("lines {first}–{last}: {}", error.message);
     }
     match failed(0, error) {
-        TransferEvent::Failed { rows, error, .. } => TransferEvent::Failed {
+        TransferEvent::Failed {
+            rows, error, log, ..
+        } => TransferEvent::Failed {
             rows,
             line: f.line,
             error,
+            log,
         },
         other => other,
     }
@@ -1057,9 +1060,15 @@ fn with_note(event: TransferEvent, note: &str) -> TransferEvent {
             rows,
             line,
             mut error,
+            log,
         } => {
             error.message = format!("{}; {note}", error.message);
-            TransferEvent::Failed { rows, line, error }
+            TransferEvent::Failed {
+                rows,
+                line,
+                error,
+                log,
+            }
         }
         other => other,
     }
@@ -1108,6 +1117,7 @@ async fn run_job(
                 rows: n,
                 bytes: bytes.load(SeqCst),
                 total_bytes: Some(size),
+                step: None,
             });
         }
     };
@@ -1216,6 +1226,7 @@ async fn run_job(
                     rows: o.inserted,
                     bytes: size,
                     notes,
+                    log: Vec::new(),
                 }
             }
             Some(f) => failure_event(f),
@@ -1717,7 +1728,7 @@ mod tests {
     fn failure_events_name_the_line_or_range() {
         let e = |m: &str| AppError::new(ErrorKind::Query, m);
         let line = failure_event(BulkFailure { line: Some(12), lines: None, error: e("bad") });
-        assert!(matches!(&line, TransferEvent::Failed { rows: 0, line: Some(12), error } if error.message == "bad"));
+        assert!(matches!(&line, TransferEvent::Failed { rows: 0, line: Some(12), error, .. } if error.message == "bad"));
         let range = failure_event(BulkFailure { line: None, lines: Some((3, 9)), error: e("dup") });
         assert!(matches!(&range, TransferEvent::Failed { line: None, error, .. } if error.message == "lines 3–9: dup"));
     }

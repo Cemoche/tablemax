@@ -483,7 +483,10 @@ async fn export_json_all_streams() {
         &target,
     )
     .await;
-    let TransferEvent::Finished { rows, bytes, notes } = done else {
+    let TransferEvent::Finished {
+        rows, bytes, notes, ..
+    } = done
+    else {
         panic!("{done:?}");
     };
     assert_eq!(rows, 200_000);

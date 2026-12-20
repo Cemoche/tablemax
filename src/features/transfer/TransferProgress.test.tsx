@@ -23,6 +23,8 @@ const make = (over: Partial<Transfer> = {}): Transfer => ({
   line: null,
   error: null,
   notes: [],
+  step: null,
+  log: [],
   startedAt: Date.now() - 5000,
   endedAt: null,
   cancelling: false,
