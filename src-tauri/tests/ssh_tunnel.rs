@@ -826,7 +826,7 @@ async fn agent_auth_child() {
             assert!(
                 message.starts_with(
                     "ssh authentication failed: too many authentication failures (the SSH \
-                     server closed the connection after "
+                     server closed the connection while "
                 ),
                 "{message}"
             );
