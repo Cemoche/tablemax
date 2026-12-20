@@ -135,6 +135,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     diagrams: false,
     users: false,
     processes: false,
+    backup: false,
   };
   const dialectOf = (kind: unknown) =>
     kind === "mySql" || kind === "mariaDb" ? "mySql" : kind === "sqlite" ? "sqlite" : "postgres";

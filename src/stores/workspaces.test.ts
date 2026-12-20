@@ -1572,6 +1572,15 @@ test("capability mirrors: processes off for every kind until the Process List sh
   expect(documentCapabilities.processes).toBe(false);
 });
 
+test("capability mirrors: backup off for every kind until the backup plan's Task 12", () => {
+  // Mirror of `driver::capabilities` (`capabilities_per_kind` in Rust).
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer", "clickHouse"] as const) {
+    expect(sqlCapabilities(dialect).backup, dialect).toBe(false);
+  }
+  expect(documentCapabilities.backup).toBe(false);
+  expect(keyValueCapabilities.backup).toBe(false);
+});
+
 test("openQueryTab asks for the focus of the new tab (#39)", async () => {
   const id = await open();
   useWorkspaces.getState().openQueryTab(id);
