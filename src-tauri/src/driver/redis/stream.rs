@@ -27,7 +27,7 @@ use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::TlsConnector;
 
-use crate::driver::tls::{rustls_client_config_async, ssl_modes_for};
+use crate::driver::tls::{TlsState, rustls_client_config_async, ssl_modes_for};
 use crate::driver::{ConnectParams, DriverKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay;
@@ -44,10 +44,17 @@ pub const NO_TLS_ANSWER: &str = "the server did not answer TLS: is TLS enabled o
 /// A plain client on a port that speaks TLS (spec R13).
 pub const CLOSED_ON_PLAIN: &str = "the server closed the connection: does it require TLS?";
 
+/// An open stream and what its handshake negotiated (#612, #709): `Off` for a plain stream,
+/// else the state of the TLS handshake done on it under the mode's verifier.
+pub struct Opened {
+    pub io: Box<dyn RedisIo>,
+    pub tls: TlsState,
+}
+
 /// Opens the stream to `p`'s server (see the module docs). TLS mode `Prefer` and Unix
 /// sockets are refused (`Invalid`) before anything is dialed; so are unreadable CA,
 /// certificate or key files.
-pub async fn open(p: &ConnectParams) -> AppResult<Box<dyn RedisIo>> {
+pub async fn open(p: &ConnectParams) -> AppResult<Opened> {
     if !ssl_modes_for(DriverKind::Redis).contains(&p.ssl.mode) {
         return Err(AppError::new(
             ErrorKind::Invalid,
@@ -66,10 +73,18 @@ pub async fn open(p: &ConnectParams) -> AppResult<Box<dyn RedisIo>> {
         Some(route) => Box::new(route.connect().await?.0),
         None => Box::new(relay::connect_server(&p.host, p.port).await?),
     };
-    match tls {
-        None => Ok(stream),
-        Some(config) => over_tls(stream, config, &p.host).await,
-    }
+    // The state comes from the stream returned: a handshake that did not complete fails
+    // the connect, so only a stream that went through it is reported encrypted.
+    Ok(match tls {
+        None => Opened {
+            io: stream,
+            tls: TlsState::Off,
+        },
+        Some(config) => Opened {
+            io: over_tls(stream, config, &p.host).await?,
+            tls: TlsState::negotiated(p.ssl.mode, true),
+        },
+    })
 }
 
 /// The TLS handshake with `host` on `stream`, within [`TLS_TIMEOUT`].
@@ -573,7 +588,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RespGuard<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::tls::{SslConfig, SslMode, rustls_client_config};
+    use crate::driver::tls::{SslConfig, SslMode, TlsState, rustls_client_config};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn scan(bytes: &[u8]) -> Result<Scanner, Violation> {
@@ -902,5 +917,30 @@ mod tests {
         let e = open(&p).await.err().unwrap();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         assert!(e.message.contains("Unix socket"), "{}", e.message);
+    }
+
+    /// #709: the stream says what it negotiated. `Disable` is clear text, from the plain
+    /// stream actually opened (a listener that never speaks: no handshake to wait for).
+    #[tokio::test]
+    async fn a_plain_stream_reports_clear_text() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = ConnectParams {
+            kind: DriverKind::Redis,
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            user: String::new(),
+            password: None,
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig {
+                mode: SslMode::Disable,
+                ..Default::default()
+            },
+            tunnel: None,
+            mongo: None,
+            traffic: None,
+        };
+        let opened = open(&p).await.unwrap();
+        assert_eq!(opened.tls, TlsState::Off);
     }
 }
