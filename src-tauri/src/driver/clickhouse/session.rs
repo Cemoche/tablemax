@@ -35,8 +35,9 @@
 //!
 //! # What is not here yet
 //!
-//! `table_info` / `table_ddl` (Task 8) and `execute` (Task 9) are `Invalid`; grid edits
-//! (`apply`) always are: ClickHouse is read only in the grid.
+//! `execute` (Task 9) is `Invalid`; grid edits (`apply`) always are: ClickHouse is read
+//! only in the grid. `table_info` / `table_ddl` / `table_identity` (Task 8) read the
+//! `system.*` tables and `SHOW CREATE` (`meta.rs`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -52,7 +53,7 @@ use super::meta;
 use super::tsv::{BodyEnd, Fidelity, TsvDecoder};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::cancel::StatementCancel;
-use crate::driver::meta::TableInfo;
+use crate::driver::meta::{TableInfo, object_not_found};
 use crate::driver::query::{FilterCombine, SqlParam, Statement, build_filtered_count, read_count};
 use crate::driver::tls::{self, TlsState};
 use crate::driver::dml::ApplyOutcome;
@@ -66,6 +67,9 @@ use crate::value::{CellValue, MAX_RESULT_ROWS, filtered_count_cap};
 
 /// The format of every result (spec §6.2).
 pub const FORMAT: &str = "TabSeparatedWithNamesAndTypes";
+
+/// ClickHouse's `ACCESS_DENIED` (the user lacks a grant).
+const ACCESS_DENIED: u16 = 497;
 
 /// How long `close()` waits for the `KILL QUERY` of what was running.
 pub const CLOSE_KILL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -530,6 +534,14 @@ impl ClickHouseSession {
         Ok(true)
     }
 
+    /// The database and name of `obj` (its database, else the session's).
+    fn place(&self, obj: &ObjectRef) -> (String, String) {
+        (
+            self.schema_or_current(obj.schema.as_deref()).to_string(),
+            obj.name.clone(),
+        )
+    }
+
     async fn metadata(&self, sql: &str, params: Vec<String>) -> AppResult<Vec<Vec<CellValue>>> {
         let params: Vec<SqlParam> = params.into_iter().map(SqlParam::Text).collect();
         Ok(self
@@ -671,12 +683,66 @@ impl Session for ClickHouseSession {
         ))
     }
 
-    async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
-        Err(not_yet("table structure"))
+    /// The identity first, then the rest: a change between them makes the metadata newer
+    /// than the identity, never older (`meta::identity_of` says what it sees and misses).
+    async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
+        let (db, name) = self.place(obj);
+        let at = vec![db.clone(), name.clone()];
+        let identity = self.metadata(meta::IDENTITY_SQL, at.clone()).await?;
+        let table = self.metadata(meta::TABLE_SQL, at.clone()).await?;
+        let (Some(identity), Some(table)) = (identity.first(), table.first()) else {
+            return Err(object_not_found(&db, &name));
+        };
+        let columns = self.metadata(meta::COLUMNS_SQL, at.clone()).await?;
+        // `system.data_skipping_indices` needs its own grant (code 497 without it, unlike
+        // `system.tables` / `system.columns`, which show what the user may read): without
+        // it the skip indexes are left out (the DDL still shows them).
+        let indexes = match self.metadata(meta::SKIP_INDEXES_SQL, at).await {
+            Err(e) if e.code == Some(ACCESS_DENIED) => Vec::new(),
+            other => other?,
+        };
+        let object = ObjectRef {
+            schema: Some(db),
+            name,
+        };
+        Ok(meta::table_info(
+            object,
+            table,
+            &columns,
+            &indexes,
+            Some(identity),
+        ))
     }
 
-    async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
-        Err(not_yet("DDL"))
+    /// The identity of `obj` now, as `table_info` reads it (one request).
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let (db, name) = self.place(obj);
+        let rows = self
+            .metadata(meta::IDENTITY_SQL, vec![db.clone(), name.clone()])
+            .await?;
+        match rows.first() {
+            Some(row) => Ok(meta::identity_of(row)),
+            None => Err(object_not_found(&db, &name)),
+        }
+    }
+
+    /// `SHOW CREATE TABLE`, or `SHOW CREATE DICTIONARY` for a dictionary (the engine read
+    /// first; no such object: `NotFound`).
+    async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
+        let (db, name) = self.place(obj);
+        let table = self
+            .metadata(meta::TABLE_SQL, vec![db.clone(), name.clone()])
+            .await?;
+        let Some(engine) = table.first().and_then(|r| r.first()).and_then(meta::text) else {
+            return Err(object_not_found(&db, &name));
+        };
+        let rows = self
+            .metadata(&meta::ddl_sql(&engine, &db, &name), Vec::new())
+            .await?;
+        rows.first()
+            .and_then(|r| r.first())
+            .and_then(meta::text)
+            .ok_or_else(|| AppError::new(ErrorKind::Query, "the server returned no DDL"))
     }
 
     async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {

@@ -70,7 +70,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `REPEATABLEREAD` read of no row (`WHERE 1 = 0`), whose intent-shared table lock is held to
   the end; never a row lock, which deadlocked two commits updating that row, #951, nor a
   stronger table lock on top, which deadlocked two commits on an empty table, #949,
-  `sqlserver/apply.rs`) — and a table that is not the one the tab
+  `sqlserver/apply.rs`); ClickHouse, read only in the grid, reports one too (the table's
+  `system.tables` UUID plus its column list, no server identity: `clickhouse/meta.rs`
+  `identity_of` lists what it misses) — and a table that is not the one the tab
   read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
