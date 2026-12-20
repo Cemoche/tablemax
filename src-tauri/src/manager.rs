@@ -176,6 +176,8 @@ pub const SESSION_CLOSED_BY_EXPORT: &str =
     "The export of this tab's result stopped and closed its connection: its temporary tables and session settings are gone too. Run again to reconnect.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
+/// `open_workspace_for` stopped by [`SessionManager::cancel_open`] (Cancel of a Connect, #608).
+pub const OPEN_CANCELLED: &str = "the connection was cancelled";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -885,6 +887,8 @@ struct State {
 struct Claim {
     connection_id: String,
     owner: String,
+    /// Set by [`SessionManager::cancel_open`]: the open stops where it is (#608).
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl State {
@@ -959,16 +963,43 @@ struct Opening<'a> {
 impl Opening<'_> {
     /// Hands the opened workspace to the window that claimed it. When the claim is gone
     /// ([`SessionManager::close_owned_by`]: that window was closed, or its page reloaded,
-    /// while the connection was opening), nothing is inserted and the workspace comes back
-    /// to be closed. One lock for the check and the insertion.
-    fn settle(&self, workspace_id: &str, ws: Workspace) -> Option<Workspace> {
+    /// while the connection was opening) or was cancelled ([`SessionManager::cancel_open`]),
+    /// nothing is inserted and the workspace comes back to be closed, with the error the
+    /// open ends with. One lock for the check and the insertion.
+    fn settle(&self, workspace_id: &str, ws: Workspace) -> Result<(), (Workspace, AppError)> {
         let mut st = self.mgr.state();
-        let Some(owner) = st.opening.get(&self.claim).map(|c| c.owner.clone()) else {
-            return Some(ws);
+        let Some(claim) = st.opening.get(&self.claim) else {
+            return Err((ws, AppError::new(ErrorKind::Cancelled, WINDOW_CLOSED)));
         };
+        if *claim.cancel.borrow() {
+            return Err((ws, AppError::new(ErrorKind::Cancelled, OPEN_CANCELLED)));
+        }
+        let owner = claim.owner.clone();
         st.owners.insert(workspace_id.to_string(), owner);
         st.workspaces.insert(workspace_id.to_string(), ws);
-        None
+        Ok(())
+    }
+
+    /// Resolves once the open is cancelled ([`SessionManager::cancel_open`]); never when it
+    /// is not. A cancel sent before this is called is seen too (the channel keeps it).
+    fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let rx = self
+            .mgr
+            .state()
+            .opening
+            .get(&self.claim)
+            .map(|c| c.cancel.subscribe());
+        async move {
+            match rx {
+                Some(mut rx) => {
+                    if rx.wait_for(|c| *c).await.is_err() {
+                        // The claim is gone (the window closed): `settle` says so.
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
     }
 }
 
@@ -1938,6 +1969,9 @@ impl SessionManager {
         })
         .await
         .map(Some)
+        // Everything the SSH side answers is marked as SSH's, whatever its text (#608): the
+        // interface asks for the SSH secret on these only, never on a database's refusal.
+        .map_err(AppError::from_ssh)
     }
 
     /// The workspace's live tunnel (`None` without SSH), reopened with `held_secret` or
@@ -2134,10 +2168,17 @@ impl SessionManager {
             .and(ssh_secret.clone())
             .map(HeldSecret);
         let resolved = self.resolve_password(&config, password).await?;
+        // A cancel (#608) drops the step in flight: the tunnel's open (as its timeout does),
+        // then the driver's connect, whose socket and relay go with it.
+        let cancelled = opening.cancelled();
+        tokio::pin!(cancelled);
+        let stopped = || AppError::new(ErrorKind::Cancelled, OPEN_CANCELLED);
         let traffic = Arc::new(Traffic::default());
-        let tunnel = self
-            .open_tunnel(&config, ssh_secret, accept_fingerprint, traffic.clone())
-            .await?;
+        let tunnel = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(stopped()),
+            t = self.open_tunnel(&config, ssh_secret, accept_fingerprint, traffic.clone()) => t?,
+        };
         let measured = counted(&config);
         let connecting = connect(
             self.flags,
@@ -2146,7 +2187,12 @@ impl SessionManager {
             tunnel.as_ref(),
             Some(&traffic),
         );
-        let browse = match connecting.await {
+        let browse = tokio::select! {
+            biased;
+            () = &mut cancelled => Err(stopped()),
+            c = connecting => c,
+        };
+        let browse = match browse {
             Ok(browse) => browse,
             Err(e) => {
                 if let Some(t) = tunnel {
@@ -2167,7 +2213,7 @@ impl SessionManager {
             target: store::target_id(&config),
         };
         let tls = info.security.tls;
-        let unclaimed = opening.settle(
+        let settled = opening.settle(
             &info.workspace_id,
             Workspace {
                 config,
@@ -2194,10 +2240,11 @@ impl SessionManager {
                 tls,
             },
         );
-        if let Some(ws) = unclaimed {
-            // Its window went away while it connected: nobody would ever close it.
+        if let Err((ws, e)) = settled {
+            // Its window went away, or the open was cancelled, while it connected: nobody
+            // would ever close it.
             let _ = self.close_taken(&info.workspace_id, ws, Vec::new()).await;
-            return Err(AppError::new(ErrorKind::Cancelled, WINDOW_CLOSED));
+            return Err(e);
         }
         Ok(info)
     }
@@ -5292,9 +5339,25 @@ impl SessionManager {
             Claim {
                 connection_id: connection_id.to_string(),
                 owner: owner.to_string(),
+                cancel: tokio::sync::watch::channel(false).0,
             },
         );
         Ok(Opening { mgr: self, claim })
+    }
+
+    /// Cancels the opens of `connection_id` that the window `owner` has in flight (#608):
+    /// each stops where it is and ends with `Cancelled` ([`OPEN_CANCELLED`]), leaving nothing
+    /// open: an SSH tunnel being opened or already open is closed, a connection being made is
+    /// dropped (its socket closed, its relay listener with it), one already made is closed.
+    /// Does not wait for them. An open of another window is never touched; nothing in flight
+    /// is a no-op, and so is a workspace already open (its open was over).
+    pub fn cancel_open(&self, owner: &str, connection_id: &str) {
+        let st = self.state();
+        for claim in st.opening.values() {
+            if claim.owner == owner && claim.connection_id == connection_id {
+                claim.cancel.send_replace(true);
+            }
+        }
     }
 
     /// The window (label) that holds the connection: one of its workspaces is open there,
@@ -12711,6 +12774,134 @@ mod tests {
         }));
         let saved = mgr.save_connection(sqlserver_cfg(), None, None).await;
         experimental(saved.unwrap_err());
+    }
+
+    /// A server that accepts the connection and never answers: an open to it waits until
+    /// cancelled. Returns its port and the receiver of the accepted socket.
+    async fn silent_server() -> (u16, tokio::sync::oneshot::Receiver<tokio::net::TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = listener.accept().await {
+                let _ = tx.send(socket);
+            }
+        });
+        (port, rx)
+    }
+
+    /// Cancel of a Connect (#608): `cfg` is saved, opened against a server that never answers,
+    /// then cancelled once the server got the connection. The open ends with `Cancelled`, the
+    /// server sees its connection closed, nothing is left in the state, and the connection is
+    /// free again. A cancel from another window touches nothing.
+    async fn cancelled_open_leaves_nothing(
+        c: ConnectionConfig,
+        rx: tokio::sync::oneshot::Receiver<tokio::net::TcpStream>,
+        ssh_secret: Option<String>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(manager(&dir, Arc::new(MemorySecretStore::new())));
+        let saved = mgr.save_connection(c, None, None).await.unwrap();
+        let open = tokio::spawn({
+            let (mgr, id) = (mgr.clone(), saved.id.clone());
+            async move { mgr.open_workspace(&id, None, ssh_secret, None).await }
+        });
+        let mut socket = tokio::time::timeout(WAIT, rx).await.unwrap().unwrap();
+        mgr.cancel_open("another-window", &saved.id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!open.is_finished(), "another window's cancel stops nothing");
+        mgr.cancel_open(crate::windows::MAIN, &saved.id);
+        let err = tokio::time::timeout(WAIT, open)
+            .await
+            .expect("the cancel ends the open at once")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Cancelled, OPEN_CANCELLED));
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(WAIT, async {
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the cancelled attempt's connection is closed");
+        {
+            let st = mgr.state();
+            assert!(st.workspaces.is_empty() && st.opening.is_empty());
+        }
+        // Not held any more: a new open is not refused as another window's.
+        let other = mgr.open_workspace_for("other", &saved.id, None, None, None);
+        let err = tokio::time::timeout(Duration::from_millis(300), other).await;
+        if let Ok(Err(e)) = err {
+            assert_ne!(e.kind, ErrorKind::OpenInOtherWindow);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_open_stops_the_driver_connect() {
+        let (port, rx) = silent_server().await;
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        cancelled_open_leaves_nothing(c, rx, None).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_open_stops_the_ssh_tunnel() {
+        let (port, rx) = silent_server().await;
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        c.host = "db.internal".into();
+        let mut s = ssh(SshAuth::Password);
+        s.host = "127.0.0.1".into();
+        s.port = Some(port);
+        s.user = Some("u".into());
+        s.secret_mode = PasswordMode::Ask;
+        c.ssh = Some(s);
+        cancelled_open_leaves_nothing(c, rx, Some("tunnel-pass".into())).await;
+    }
+
+    /// Every error of the SSH side carries the SSH marker, whatever its text; a database's
+    /// own refusal never does (#608).
+    #[tokio::test]
+    async fn ssh_errors_are_marked_and_database_ones_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(MemorySecretStore::new()));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Ask);
+        c.host = "db.internal".into();
+        let mut s = ssh(SshAuth::Password);
+        s.host = "127.0.0.1".into();
+        s.port = Some(1);
+        s.user = Some("u".into());
+        s.secret_mode = PasswordMode::Ask;
+        c.ssh = Some(s);
+        // Nothing listens on port 1: the tunnel's Connection error.
+        let e = mgr
+            .test_connection(&c, Some("db".into()), Some("tunnel-pass".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert!(e.ssh, "{}", e.message);
+        // No SSH password given.
+        let e = mgr
+            .test_connection(&c, Some("db".into()), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str(), e.ssh), (ErrorKind::Auth, "ssh password required", true));
+        // No database password given: the database's side.
+        let e = mgr
+            .test_connection(&c, None, Some("tunnel-pass".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str(), e.ssh), (ErrorKind::Auth, "password required", false));
+        // Every way `SshSettings` says a secret is missing.
+        for auth in [SshAuth::Password, SshAuth::Key, SshAuth::Agent] {
+            assert!(ssh(auth).secret_required().ssh, "{auth:?}");
+        }
     }
 
     /// With the flag on, a SQL Server connection is saved and listed, and testing or

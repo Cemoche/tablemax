@@ -235,6 +235,8 @@ export const strings = {
     testing: "Testing…",
     /** Ends a running Test (#597): its answer is dropped. */
     cancelTest: "Cancel",
+    /** Ends a running Connect (#608): the attempt stops, nothing is left open. */
+    cancelConnect: "Cancel",
     save: "Save",
     saving: "Saving…",
     connecting: "Connecting…",

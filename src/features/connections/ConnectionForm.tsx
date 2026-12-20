@@ -80,6 +80,11 @@ interface Props {
    */
   onConnect: (cfg: ConnectionConfig, password: string | null, sshSecret: string | null) => void | Promise<void>;
   /**
+   * Cancel of a running Connect (#608), once the connection is saved: the attempt
+   * `onConnect` started for `connectionId` stops. Before that, the form ends its own Save.
+   */
+  onCancelConnect?: (connectionId: string) => void;
+  /**
    * The form's connection settings or typed secrets changed, or a Test / Save / Connect
    * started: a message about an earlier attempt that the form does not own (the app's
    * connect error above it) is stale (#597).
@@ -180,6 +185,7 @@ export function ConnectionForm({
   connection,
   draft,
   onConnect,
+  onCancelConnect,
   onSaved,
   onDeleted,
   onClose,
@@ -509,14 +515,26 @@ export function ConnectionForm({
     return run("save", key, saveFlow);
   };
 
+  /** The running Connect was cancelled: a Save that ends after the click connects nothing. */
+  const connectCancelled = useRef(false);
   const onConnectClick = async () => {
     if (blocked) return say("error", blocked);
     if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return say("error", strings.form.nameRequired, nameKey(cfg.name));
+    connectCancelled.current = false;
     await run("connect", key, async () => {
       const done = await saveFlow();
-      if (done) await onConnect(done.saved, done.password, done.sshSecret);
+      if (done && !connectCancelled.current) await onConnect(done.saved, done.password, done.sshSecret);
     });
+  };
+  /**
+   * Cancel of a running Connect (#608): its Save's flow ends (a prompt included), and the
+   * connection's open, once it started, stops in the backend. The form is free at once.
+   */
+  const cancelConnect = () => {
+    connectCancelled.current = true;
+    flow.abort();
+    if (cfg.id) onCancelConnect?.(cfg.id);
   };
 
   const onDelete = () =>
@@ -1005,6 +1023,11 @@ export function ConnectionForm({
           {busy === "test" && (
             <button type="button" className={buttonClass} onClick={flow.abort}>
               {strings.form.cancelTest}
+            </button>
+          )}
+          {busy === "connect" && (
+            <button type="button" className={buttonClass} onClick={cancelConnect}>
+              {strings.form.cancelConnect}
             </button>
           )}
           <button type="button" className={buttonClass} disabled={busy !== null} onClick={onTest}>

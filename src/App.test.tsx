@@ -1143,6 +1143,30 @@ describe("Open SQLite file… (#117)", () => {
     expect(useWorkspaces.getState().workspaces).toEqual([]);
   });
 
+  test("Cancel of a running Connect stops the open in the backend; one that finished anyway is closed (#608)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.filePick).mockResolvedValue("/data/app.db");
+    vi.mocked(ipc.connectionSave).mockResolvedValue(stored);
+    let finish!: (v: typeof sqliteInfo) => void;
+    vi.mocked(ipc.workspaceOpen).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    vi.mocked(ipc.workspaceOpenCancel).mockResolvedValue();
+    vi.mocked(ipc.workspaceClose).mockResolvedValue();
+    render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await user.click(openSqlite());
+    await user.click(await screen.findByRole("button", { name: strings.form.connect }));
+    await waitFor(() => expect(ipc.workspaceOpen).toHaveBeenCalledWith("s1", null, null, null));
+    await user.click(screen.getByRole("button", { name: strings.form.cancelConnect }));
+    expect(ipc.workspaceOpenCancel).toHaveBeenCalledWith("s1");
+    await waitFor(() => expect(screen.getByRole("button", { name: strings.form.connect })).toBeEnabled());
+    expect(screen.getByLabelText(strings.form.sqlitePath)).toHaveValue("/data/app.db");
+    // The backend had opened it before the cancel reached it: closed when its answer lands.
+    await act(async () => finish(sqliteInfo));
+    await waitFor(() => expect(ipc.workspaceClose).toHaveBeenCalledWith(sqliteInfo.workspaceId));
+    await waitFor(() => expect(useWorkspaces.getState().workspaces).toEqual([]));
+    expect(screen.getByLabelText(strings.form.sqlitePath)).toBeInTheDocument();
+  });
+
   test("the palette's Open SQLite file… asks before dropping a form's edits, then picks", async () => {
     const user = userEvent.setup();
     vi.mocked(ipc.filePick).mockResolvedValue("/data/app.db");

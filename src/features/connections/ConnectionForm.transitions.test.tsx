@@ -348,6 +348,36 @@ describe("rule 5: busy states", () => {
     expect(status()).toBeNull();
   });
 
+  test("a running Connect has a Cancel: the open of the saved connection stops and the form is free (#608)", async () => {
+    const user = userEvent.setup();
+    const opening = deferred<void>();
+    const onConnect = vi.fn(() => opening.promise);
+    // The app ends the open's flow at once: its promise settles.
+    const onCancelConnect = vi.fn(() => opening.resolve());
+    render(<ConnectionForm connection={saved} onConnect={onConnect} onCancelConnect={onCancelConnect} />);
+    await user.click(button(strings.form.connect));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(1));
+    expect(button(strings.form.connecting).disabled).toBe(true);
+    expect(button(strings.form.test).disabled).toBe(true);
+    await user.click(button(strings.form.cancelConnect));
+    expect(onCancelConnect).toHaveBeenCalledExactlyOnceWith("abc");
+    await waitFor(() => expect(button(strings.form.connect).disabled).toBe(false));
+    expect(screen.queryByRole("button", { name: strings.form.cancelConnect })).toBeNull();
+  });
+
+  test("Cancel during a Connect's save connects nothing once the save ends (#608)", async () => {
+    const user = userEvent.setup();
+    const saving = deferred<ConnectionConfig>();
+    vi.mocked(ipc.connectionSave).mockReturnValueOnce(saving.promise);
+    const onConnect = vi.fn();
+    render(<ConnectionForm connection={saved} onConnect={onConnect} onCancelConnect={vi.fn()} />);
+    await user.click(button(strings.form.connect));
+    await user.click(button(strings.form.cancelConnect));
+    await waitFor(() => expect(button(strings.form.connect).disabled).toBe(false));
+    await act(async () => saving.resolve(saved));
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
   test("an edit during a Test ends it: the answer about the old settings never shows", async () => {
     const user = userEvent.setup();
     const pending = deferred<string>();

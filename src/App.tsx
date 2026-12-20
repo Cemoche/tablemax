@@ -182,10 +182,22 @@ function App() {
   /** Connection of the workspace on screen (null on the connections view), read when a connect fails. */
   const shownConnection = useRef<string | null>(null);
   useSyncRef(shownConnection, showWorkspace ? activeWorkspace.connectionId : null);
+  /**
+   * Connections whose Connect was cancelled (#608): an open that the backend finished before
+   * the cancel reached it is closed when its answer lands (one that reconnected a restored
+   * workspace in place stays, as it was before).
+   */
+  const cancelledOpens = useRef(new Set<string>());
   // Each open is bound to its connection; a newer open supersedes a pending one.
   const openFlow = useConnectFlow(
     async (s, cfg: ConnectionConfig) => {
+      const existed = useWorkspaces.getState().workspaces.some((w) => w.connectionId === cfg.id);
       await openWorkspace(cfg.id, s.password, s.sshSecret, s.acceptFingerprint);
+      if (cancelledOpens.current.delete(cfg.id)) {
+        const late = existed ? undefined : useWorkspaces.getState().workspaces.find((w) => w.connectionId === cfg.id);
+        if (late) await useWorkspaces.getState().closeWorkspace(late.id);
+        return false;
+      }
       return true;
     },
     {
@@ -271,6 +283,7 @@ function App() {
   ) => {
     setLoadError(null);
     setConnectError(null);
+    cancelledOpens.current.delete(cfg.id);
     try {
       const initial = { password, sshSecret, acceptFingerprint: null };
       if (await openFlow.start(initial, cfg, flowTarget(cfg), after)) {
@@ -291,6 +304,16 @@ function App() {
       if (!disconnected || shownConnection.current !== cfg.id) setLoadError(message);
       return false;
     }
+  };
+
+  /**
+   * Cancel of the form's Connect (#608): the flow ends at once (its prompt included) and the
+   * backend stops the open where it is, leaving nothing open.
+   */
+  const cancelOpen = (connectionId: string) => {
+    cancelledOpens.current.add(connectionId);
+    openFlow.abort();
+    void ipc.workspaceOpenCancel(connectionId).catch(() => {});
   };
 
   /**
@@ -419,6 +442,7 @@ function App() {
               onConnect={async (c, password, sshSecret) => {
                 await open(c, password, sshSecret);
               }}
+              onCancelConnect={cancelOpen}
               // A connect error above the form is about settings the user has now changed (#597).
               onStale={() => setLoadError(null)}
               onClose={closeForm}

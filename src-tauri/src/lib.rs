@@ -78,6 +78,7 @@ pub fn run() {
             commands::connection_delete,
             commands::connection_test,
             commands::workspace_open,
+            commands::workspace_open_cancel,
             commands::ssh_hosts_list,
             commands::file_pick,
             commands::import_tableplus_preview,
