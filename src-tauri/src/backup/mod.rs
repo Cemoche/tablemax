@@ -17,7 +17,8 @@
 //! - [`job`] (Task 7, SSH route Task 8, SQLite branch Task 9): `backup_start`, a transfer job
 //!   of kind `JobKind::Backup` reporting `TransferEvent`s (`Progress.step`, `Finished.log`,
 //!   `Failed.log`).
-//! - [`sqlite`] (Task 9): `VACUUM INTO` a part file.
+//! - [`sqlite`] (Task 9): `VACUUM INTO` a private scratch file, then copied into the part file
+//!   through its held handle.
 //!
 //! Rules every task keeps (Global Constraints of the plan): no command takes a path (the
 //! tool is named by its opaque [`DumpTool::id`], folders are picked by a dialog opened from
@@ -81,6 +82,10 @@ impl ScanEnv {
 pub struct BackupState {
     pub tools: Arc<ToolRegistry>,
     run_dir: Option<PathBuf>,
+    /// Where a SQLite copy is written before it reaches the part file (`sqlite`'s module
+    /// docs): a private folder on disk, as the run folder may be a small memory file system
+    /// (`$XDG_RUNTIME_DIR`). `None`: the run folder.
+    scratch_dir: Option<PathBuf>,
     scan_env: ScanEnv,
 }
 
@@ -89,6 +94,7 @@ impl BackupState {
         BackupState {
             tools: Arc::new(tools),
             run_dir,
+            scratch_dir: None,
             scan_env,
         }
     }
@@ -111,17 +117,41 @@ impl BackupState {
                 None
             }
         };
-        BackupState::new(
+        // The same per-process folder under the local data folder (on disk), swept the same
+        // way (a copy a crash left behind goes with its instance's folder).
+        let scratch_dir = match &run_dir {
+            Some(run) => match child::run_dir(None, local_data) {
+                Ok(disk) if disk != *run => {
+                    child::sweep(&disk);
+                    Some(disk)
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let mut state = BackupState::new(
             ToolRegistry::new(data_dir.join(TOOLS_FILE)),
             run_dir,
             ScanEnv::system(),
-        )
+        );
+        state.scratch_dir = scratch_dir;
+        state
     }
 
-    /// At app exit (`lib.rs`, after `Transfers::shutdown`): this process's run folder goes.
+    /// At app exit (`lib.rs`, after `Transfers::shutdown`): this process's run folder goes,
+    /// and its scratch folder.
     pub fn shutdown(&self) {
-        if let Some(dir) = &self.run_dir {
+        for dir in [&self.run_dir, &self.scratch_dir].into_iter().flatten() {
             child::remove_own(dir);
+        }
+    }
+
+    /// The private folder a SQLite copy is first written to: on disk, owner-only (0700), of
+    /// this process.
+    pub fn scratch_dir(&self) -> AppResult<&Path> {
+        match &self.scratch_dir {
+            Some(dir) => Ok(dir),
+            None => self.run_dir(),
         }
     }
 
@@ -650,6 +680,39 @@ mod tests {
 
         state.shutdown();
         assert!(!own.exists());
+    }
+
+    /// With a memory run folder (`$XDG_RUNTIME_DIR`), a SQLite copy is first written to a
+    /// private folder of this process on disk, under the local data folder; it is swept like
+    /// the run folder and removed at exit.
+    #[cfg(unix)]
+    #[test]
+    fn scratch_folder_is_on_disk_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let local = tmp.path().join("local");
+        let gone = local.join("run").join("4294967290");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("backup-0123456789abcdef.sqlite-tmp"), "x").unwrap();
+
+        let state = BackupState::start(Some(runtime.clone()), &local, tmp.path());
+        let run = state.run_dir().unwrap().to_path_buf();
+        let scratch = state.scratch_dir().unwrap().to_path_buf();
+        assert!(run.starts_with(&runtime), "{run:?}");
+        assert_eq!(scratch, local.join("run").join(std::process::id().to_string()));
+        let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(!gone.exists());
+        state.shutdown();
+        assert!(!run.exists() && !scratch.exists());
+
+        // Without a memory run folder, both are the same folder.
+        let state = BackupState::start(None, &local, tmp.path());
+        assert_eq!(state.scratch_dir().unwrap(), state.run_dir().unwrap());
+        state.shutdown();
     }
 
     /// A run folder that cannot be made does not stop the start: the commands say why.

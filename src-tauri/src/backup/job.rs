@@ -41,7 +41,10 @@
 //! `<run dir>/backup-<16 hex>.cred` (0600 in a 0700 folder) exists from before the tool starts
 //! until the tool exited (or the job failed, was cancelled or panicked).
 //!
-//! Through SSH (Task 8) and SQLite (Task 9) are refused here until those tasks land.
+//! A SQLite workspace (Task 9) is copied by [`sqlite::copy`] (`VACUUM INTO` a private scratch
+//! file, then through the part's held handle; see its module docs): no tool, no password,
+//! the same part file, final event and cleanup. Through SSH (Task 8) is refused here until
+//! that task lands.
 
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
@@ -53,19 +56,18 @@ use super::args::{self, ArgsInput, Endpoint, OUTPUT_FILE_PLACEHOLDER, PASSWORD_F
 use super::child::{self, ChildSpec, Running, Scrubber, SecretFile, SecretFormat};
 use super::tools::{self, Choice, TOOL_NOT_USABLE};
 use super::preview::{self, Runnable};
+use super::sqlite;
 use super::{BackupRequest, BackupState, DumpTool, MissingTool, Platform, ToolKind};
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::manager::{BackupTarget, SessionManager};
+use crate::manager::{BACKUP_NOT_SUPPORTED, BackupTarget, SessionManager};
 use crate::transfer::file::PartFile;
 use crate::transfer::jobs::{Job, JobGuard, JobKind};
 use crate::transfer::{EventSink, PROGRESS_EVERY, TransferEvent, TransferStart};
 
 /// The failure a job reports when its task ended without a final event (a panic).
 pub const STOPPED_UNEXPECTEDLY: &str = "the backup stopped unexpectedly";
-/// SQLite backups come with Task 9.
-pub const SQLITE_NOT_YET: &str = "backing up a SQLite database is not available yet";
 /// Backups through the SSH tunnel come with Task 8.
 pub const SSH_NOT_YET: &str = "backing up through an SSH tunnel is not available yet";
 /// The step before the tool printed anything.
@@ -86,7 +88,7 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, message)
 }
 
-fn cancelled() -> AppError {
+pub(super) fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "backup cancelled")
 }
 
@@ -155,8 +157,18 @@ pub async fn start(
     let reached = mgr
         .backup_target(workspace_id, req.database.as_deref())
         .await?;
+    if let Some(source) = reached.sqlite_path.clone() {
+        // A copy of the file (`sqlite`): no tool, no password.
+        if req.tool_id.is_some() {
+            return Err(invalid(TOOL_NOT_USABLE));
+        }
+        let scratch = backup.scratch_dir()?.to_path_buf();
+        let started = started(&job, &target);
+        tokio::spawn(run_sqlite(job, source, scratch, part, sink));
+        return Ok(started);
+    }
     let Some(server) = reached.server.clone() else {
-        return Err(invalid(SQLITE_NOT_YET));
+        return Err(invalid(BACKUP_NOT_SUPPORTED));
     };
     let endpoint = endpoint(&reached)?;
     let found = backup.tools_or_scan().await?;
@@ -223,14 +235,7 @@ pub async fn start(
         args: argv,
         cwd: run_dir,
     };
-    let started = TransferStart {
-        job_id: job.id.clone(),
-        file_name: target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: target.to_string_lossy().into_owned(),
-    };
+    let started = started(&job, &target);
     let run = Run {
         spec,
         secret,
@@ -241,6 +246,17 @@ pub async fn start(
     };
     tokio::spawn(run_job(job, run, warnings, sink));
     Ok(started)
+}
+
+fn started(job: &Job, target: &Path) -> TransferStart {
+    TransferStart {
+        job_id: job.id.clone(),
+        file_name: target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: target.to_string_lossy().into_owned(),
+    }
 }
 
 /// On Unix the tool writes the dump to its standard output, which is the part file's
@@ -321,7 +337,26 @@ async fn run_job(job: JobGuard, run: Run, warnings: Vec<String>, sink: EventSink
     let job = last.job();
     let mut log = Vec::new();
     let outcome = dump(&job, run, &sink, &mut log).await;
-    let event = match outcome {
+    let event = final_event(&job, outcome, warnings, log);
+    drop(job);
+    last.send(event);
+}
+
+/// The SQLite job's task: [`sqlite::copy`], then its one final event.
+async fn run_sqlite(job: JobGuard, source: PathBuf, scratch: PathBuf, part: PartFile, sink: EventSink) {
+    let last = FinalEvent {
+        job: Some(job),
+        sink: Some(sink.clone()),
+    };
+    let job = last.job();
+    let outcome = sqlite::copy(&job, source, scratch, part, &sink).await;
+    let event = final_event(&job, outcome, Vec::new(), Vec::new());
+    drop(job);
+    last.send(event);
+}
+
+fn final_event(job: &Job, outcome: Outcome, warnings: Vec<String>, log: Vec<String>) -> TransferEvent {
+    match outcome {
         Ok(bytes) => TransferEvent::Finished {
             rows: 0,
             bytes,
@@ -337,12 +372,10 @@ async fn run_job(job: JobGuard, run: Run, warnings: Vec<String>, sink: EventSink
             error,
             log,
         },
-    };
-    drop(job);
-    last.send(event);
+    }
 }
 
-fn progress(bytes: u64, total_bytes: Option<u64>, step: &str) -> TransferEvent {
+pub(super) fn progress(bytes: u64, total_bytes: Option<u64>, step: &str) -> TransferEvent {
     TransferEvent::Progress {
         rows: 0,
         bytes,
@@ -359,7 +392,7 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-fn ticker() -> tokio::time::Interval {
+pub(super) fn ticker() -> tokio::time::Interval {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick
@@ -956,10 +989,18 @@ exit 9
         let mut lite = cfg(DriverKind::Sqlite);
         lite.sqlite_path = Some("/data/app.db".into());
         insert(&fx, "lite", lite, "3.45.1", TlsState::NotApplicable);
-        let e = start(&fx.mgr, &fx.state, "lite", request(BackupFormat::SqliteFile), "", dir.join("a.sqlite"), sink.clone())
+        let mut whole_only = request(BackupFormat::SqliteFile);
+        whole_only.content = crate::backup::BackupContent::SchemaOnly;
+        let e = start(&fx.mgr, &fx.state, "lite", whole_only, "", dir.join("a.sqlite"), sink.clone())
             .await
             .unwrap_err();
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SQLITE_NOT_YET));
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        let mut no_tool = request(BackupFormat::SqliteFile);
+        no_tool.tool_id = Some("0123456789abcdef".into());
+        let e = start(&fx.mgr, &fx.state, "lite", no_tool, "", dir.join("a.sqlite"), sink.clone())
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TOOL_NOT_USABLE));
         let mut ssh = pg_cfg();
         ssh.ssh = Some(crate::store::SshSettings {
             host: "bastion.example.test".into(),

@@ -215,6 +215,9 @@ pub fn check_request(kind: DriverKind, r: &BackupRequest) -> AppResult<()> {
     {
         return Err(invalid("invalid database name"));
     }
+    if kind == DriverKind::Sqlite && r.content != BackupContent::Full {
+        return Err(invalid("a SQLite backup copies the whole file"));
+    }
     if !r.tables.is_empty() {
         if kind == DriverKind::Sqlite {
             return Err(invalid("a SQLite backup copies the whole file"));
@@ -1740,6 +1743,11 @@ mod tests {
         let mut r = request(BackupFormat::SqliteFile);
         r.tables = vec![table("t")];
         refused(check_request(DriverKind::Sqlite, &r), "whole file");
+        for content in [BackupContent::SchemaOnly, BackupContent::DataOnly] {
+            let mut r = request(BackupFormat::SqliteFile);
+            r.content = content;
+            refused(check_request(DriverKind::Sqlite, &r), "whole file");
+        }
         let mut r = request(BackupFormat::Plain);
         r.tables = vec![table("t")];
         assert!(ok(DriverKind::MySql, &r));
