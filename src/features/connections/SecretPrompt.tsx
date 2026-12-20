@@ -1,5 +1,6 @@
 import { useRef, useState, type FormEvent } from "react";
 import { serverText, strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { SecretPromptKind } from "./useConnectFlow";
 import { SecretInput } from "./SecretInput";
@@ -12,10 +13,12 @@ interface Props {
   okLabel?: string;
   onSubmit: (secret: string) => void;
   onCancel: () => void;
+  /** Offers "No password" (#608): the account has none, the connection stops asking. */
+  onNoPassword?: () => void;
 }
 
 /** Modal asking for the DB password, the SSH password or the SSH key passphrase. */
-export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, onCancel }: Props) {
+export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, onCancel, onNoPassword }: Props) {
   const text = strings.secretPrompt[kind];
   const [secret, setSecret] = useState("");
   const ref = useRef<HTMLFormElement>(null);
@@ -49,6 +52,16 @@ export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, o
           <button type="button" onClick={onCancel} className="rounded-sm border border-border px-3 py-1 outline-none focus-visible:focus-ring">
             {strings.secretPrompt.cancel}
           </button>
+          {onNoPassword && (
+            <button
+              type="button"
+              onClick={onNoPassword}
+              {...tip(strings.secretPrompt.noPasswordTip)}
+              className="rounded-sm border border-border px-3 py-1 outline-none focus-visible:focus-ring"
+            >
+              {strings.secretPrompt.noPassword}
+            </button>
+          )}
           <button type="submit" className="rounded-sm bg-accent-strong px-3 py-1 text-accent-contrast outline-none focus-visible:focus-ring">
             {okLabel ?? strings.secretPrompt.ok}
           </button>

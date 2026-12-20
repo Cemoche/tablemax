@@ -1167,6 +1167,16 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
 });
 
+// error.rs the_ssh_marker_is_serialized_only_when_set (the same literal JSON).
+test("the SSH marker and authUnsupported (#608)", () => {
+  const ssh: AppError = JSON.parse('{"kind":"auth","message":"ssh authentication failed","ssh":true}');
+  expect(ssh.ssh).toBe(true);
+  const db: AppError = JSON.parse('{"kind":"auth","message":"ssh authentication failed"}');
+  expect(Object.keys(db)).toEqual(["kind", "message"]);
+  const kind: ErrorKind = "authUnsupported";
+  expect(JSON.parse('{"kind":"authUnsupported","message":"x"}')).toEqual({ kind, message: "x" });
+});
+
 // error.rs host_is_serialized_only_when_set (the same literal JSON).
 test("a changed host key carries the offending known_hosts line", () => {
   const e: AppError = JSON.parse(

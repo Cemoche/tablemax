@@ -439,7 +439,7 @@ test("Save asking for the SSH password again asks in a prompt that says why (#59
     ...saved,
     ssh: { host: "bastion", port: null, user: null, auth: "password", keyFile: null, secretMode: "keyring" },
   };
-  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "auth", message: "ssh password required" });
+  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "auth", ssh: true, message: "ssh password required" });
   render(<ConnectionForm connection={withSsh} onConnect={vi.fn()} />);
   await user.type(screen.getByLabelText("SSH host"), "2");
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -473,7 +473,7 @@ test("Test asks to trust an unknown host key, then retries accepting it", async 
 test("Test prompts for a missing passphrase and retries with it", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.connectionTest)
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockResolvedValueOnce("16.4");
   render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
   await user.click(screen.getByRole("button", { name: "Test" }));
@@ -847,7 +847,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     expect(screen.queryByLabelText(/authentication/i)).toBeNull();
     expect(document.body.textContent).not.toMatch(/windows|entra|kerberos|ntlm|active directory|integrated/i);
     const storage = [...(screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).options];
-    expect(storage.map((o) => o.value)).toEqual(["keyring", "ask"]);
+    expect(storage.map((o) => o.value)).toEqual(["keyring", "ask", "none"]);
     expect(screen.getByLabelText(strings.form.user)).toBeInTheDocument();
     expect(screen.getByLabelText(strings.form.password)).toBeInTheDocument();
   });
@@ -1700,7 +1700,7 @@ describe("Escape closes the form (#118)", () => {
     const onClose = vi.fn();
     vi.mocked(ipc.connectionTest)
       .mockRejectedValueOnce({ kind: "hostKeyUnknown", message: FP, host: "bastion:22" })
-      .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" });
+      .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" });
     render(<ConnectionForm connection={saved} onConnect={vi.fn()} onClose={onClose} />);
     const testButton = screen.getByRole("button", { name: "Test" });
     await user.click(testButton);
@@ -3029,12 +3029,13 @@ describe("Redis (experimental, #297)", () => {
     for (const what of ["CA certificate", "Client certificate", "Client key"]) {
       expect(screen.getByRole("button", { name: `Browse for ${what}` })).toBeInTheDocument();
     }
-    // The other drivers keep two storages; leaving Redis restores the keyring.
+    // The same storages for every engine (#608); leaving Redis restores the keyring.
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "postgres" } });
     expect(storage()).toBe("keyring");
     expect([...(screen.getByLabelText("Password storage") as HTMLSelectElement).options].map((o) => o.value)).toEqual([
       "keyring",
       "ask",
+      "none",
     ]);
     expect(field("User")).not.toHaveAttribute("placeholder");
   });
@@ -3562,13 +3563,14 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     for (const what of [strings.ssl.caFile, strings.ssl.certFile, strings.ssl.keyFile]) {
       expect(screen.getByRole("button", { name: strings.ssl.browseFor(what) })).toBeInTheDocument();
     }
-    // Leaving ClickHouse: the other engine's port, its two storages, no hints.
+    // Leaving ClickHouse: the other engine's port, the same storages (#608), no hints.
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "mySql" } });
     expect(dbPort().value).toBe("3306");
     expect(field(strings.form.user)).not.toHaveAttribute("placeholder");
     expect([...(screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).options].map((o) => o.value)).toEqual([
       "keyring",
       "ask",
+      "none",
     ]);
   });
 

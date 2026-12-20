@@ -182,6 +182,25 @@ describe("rule 2: one secrets rule for Test, Save and Connect", () => {
     expect(vi.mocked(ipc.connectionSave).mock.calls[0][1]).toBe("tablemax");
   });
 
+  test("an account without a password: No password in the prompt sets Password storage to None and tests without one (#608)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValueOnce(required).mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    change(strings.form.name, "New");
+    await user.click(button(strings.form.test));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.noPassword }));
+    await waitFor(() => expect(status()).toBe(strings.form.testOk("16.4")));
+    const [config, password] = vi.mocked(ipc.connectionTest).mock.calls[1];
+    expect(config.passwordMode).toBe("none");
+    expect(password).toBeNull();
+    expect(field(strings.form.passwordMode).value).toBe("none");
+    // Saved so: the next Connect asks nothing.
+    await user.click(button(strings.form.save));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].passwordMode).toBe("none");
+  });
+
   test("a typed password is sent as typed: no prompt", async () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionTest).mockResolvedValueOnce("16.4");
@@ -346,6 +365,36 @@ describe("rule 5: busy states", () => {
     expect(screen.queryByRole("button", { name: strings.form.cancelTest })).toBeNull();
     await act(async () => pending.resolve("16.4"));
     expect(status()).toBeNull();
+  });
+
+  test("a running Connect has a Cancel: the open of the saved connection stops and the form is free (#608)", async () => {
+    const user = userEvent.setup();
+    const opening = deferred<void>();
+    const onConnect = vi.fn(() => opening.promise);
+    // The app ends the open's flow at once: its promise settles.
+    const onCancelConnect = vi.fn(() => opening.resolve());
+    render(<ConnectionForm connection={saved} onConnect={onConnect} onCancelConnect={onCancelConnect} />);
+    await user.click(button(strings.form.connect));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(1));
+    expect(button(strings.form.connecting).disabled).toBe(true);
+    expect(button(strings.form.test).disabled).toBe(true);
+    await user.click(button(strings.form.cancelConnect));
+    expect(onCancelConnect).toHaveBeenCalledExactlyOnceWith("abc");
+    await waitFor(() => expect(button(strings.form.connect).disabled).toBe(false));
+    expect(screen.queryByRole("button", { name: strings.form.cancelConnect })).toBeNull();
+  });
+
+  test("Cancel during a Connect's save connects nothing once the save ends (#608)", async () => {
+    const user = userEvent.setup();
+    const saving = deferred<ConnectionConfig>();
+    vi.mocked(ipc.connectionSave).mockReturnValueOnce(saving.promise);
+    const onConnect = vi.fn();
+    render(<ConnectionForm connection={saved} onConnect={onConnect} onCancelConnect={vi.fn()} />);
+    await user.click(button(strings.form.connect));
+    await user.click(button(strings.form.cancelConnect));
+    await waitFor(() => expect(button(strings.form.connect).disabled).toBe(false));
+    await act(async () => saving.resolve(saved));
+    expect(onConnect).not.toHaveBeenCalled();
   });
 
   test("an edit during a Test ends it: the answer about the old settings never shows", async () => {

@@ -146,6 +146,22 @@ test("restored_workspace_connects_on_activation", async () => {
   expect(await screen.findByText("table data in w1")).toBeInTheDocument();
 });
 
+test("No password in the prompt saves the connection without one and connects; it is not asked again (#608)", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  expect(await screen.findByRole("tab", { name: "users" })).toBeInTheDocument();
+  vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce(info);
+  vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+  await user.click(tab("Query 1"));
+  const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.noPassword }));
+  expect(await screen.findByText("query editor in w1")).toBeInTheDocument();
+  expect(ipc.connectionSave).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(ipc.connectionSave).mock.calls[0]).toEqual([expect.objectContaining({ id: "c1", passwordMode: "none" }), null, null]);
+  expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", null, null, null);
+  expect(useConnections.getState().items.find((c) => c.id === "c1")?.passwordMode).toBe("none");
+});
+
 test("an SSH workspace asks to trust an unknown host key on activation; cancel keeps it", async () => {
   vi.mocked(ipc.connectionsList).mockResolvedValue([
     cfg({
@@ -1141,6 +1157,30 @@ describe("Open SQLite file… (#117)", () => {
     expect(await screen.findByText("file is not a database")).toBeInTheDocument();
     expect(screen.getByLabelText(strings.form.sqlitePath)).toHaveValue("/data/app.db");
     expect(useWorkspaces.getState().workspaces).toEqual([]);
+  });
+
+  test("Cancel of a running Connect stops the open in the backend; one that finished anyway is closed (#608)", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.filePick).mockResolvedValue("/data/app.db");
+    vi.mocked(ipc.connectionSave).mockResolvedValue(stored);
+    let finish!: (v: typeof sqliteInfo) => void;
+    vi.mocked(ipc.workspaceOpen).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    vi.mocked(ipc.workspaceOpenCancel).mockResolvedValue();
+    vi.mocked(ipc.workspaceClose).mockResolvedValue();
+    render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await user.click(openSqlite());
+    await user.click(await screen.findByRole("button", { name: strings.form.connect }));
+    await waitFor(() => expect(ipc.workspaceOpen).toHaveBeenCalledWith("s1", null, null, null));
+    await user.click(screen.getByRole("button", { name: strings.form.cancelConnect }));
+    expect(ipc.workspaceOpenCancel).toHaveBeenCalledWith("s1");
+    await waitFor(() => expect(screen.getByRole("button", { name: strings.form.connect })).toBeEnabled());
+    expect(screen.getByLabelText(strings.form.sqlitePath)).toHaveValue("/data/app.db");
+    // The backend had opened it before the cancel reached it: closed when its answer lands.
+    await act(async () => finish(sqliteInfo));
+    await waitFor(() => expect(ipc.workspaceClose).toHaveBeenCalledWith(sqliteInfo.workspaceId));
+    await waitFor(() => expect(useWorkspaces.getState().workspaces).toEqual([]));
+    expect(screen.getByLabelText(strings.form.sqlitePath)).toBeInTheDocument();
   });
 
   test("the palette's Open SQLite file… asks before dropping a form's edits, then picks", async () => {

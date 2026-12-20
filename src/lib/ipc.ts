@@ -106,6 +106,14 @@ export const workspaceOpen = (
 ) =>
   invoke<WorkspaceInfo>("workspace_open", { connectionId, password, sshSecret, acceptFingerprint });
 
+/**
+ * Cancels this window's `workspaceOpen` of the connection in flight (Cancel of a Connect,
+ * #608): it rejects with `cancelled`, leaving nothing open (tunnel, connection). Does not wait
+ * for it; nothing in flight is a no-op, and so is an open already over.
+ */
+export const workspaceOpenCancel = (connectionId: string) =>
+  invoke<void>("workspace_open_cancel", { connectionId });
+
 /** Concrete host aliases of ~/.ssh/config. */
 export const sshHostsList = () => invoke<string[]>("ssh_hosts_list");
 

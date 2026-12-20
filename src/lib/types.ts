@@ -44,7 +44,12 @@ export type ErrorKind =
    */
   | "certificateUntrusted"
   /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
-  | "tlsUnavailable";
+  | "tlsUnavailable"
+  /**
+   * The server asks for a login method TableMax does not answer (MySQL / MariaDB); message =
+   * TableMax's own text. Not `auth`: no password prompt can help (#608).
+   */
+  | "authUnsupported";
 
 export interface AppError {
   kind: ErrorKind;
@@ -64,6 +69,12 @@ export interface AppError {
    * about (for two widgets that overlap, the later one). Absent on every other error.
    */
   widgetId?: string;
+  /**
+   * Only `true`, and only on an error of the SSH side of the connection (tunnel, SSH server,
+   * agent, a missing SSH secret), set by the backend whatever the text (#608). Absent on every
+   * other error, a database server's refusal included.
+   */
+  ssh?: true;
 }
 
 export type CellValue =
