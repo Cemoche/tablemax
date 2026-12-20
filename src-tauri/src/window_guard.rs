@@ -376,6 +376,25 @@ mod tests {
         assert!(fx.mgr.ids_of_other_windows(MAIN).is_empty());
     }
 
+    /// A backup is a transfer job (`JobKind::Backup`, backup plan Task 1): its id is known
+    /// to the guard like an export's, so `transfer_cancel` and any later backup command
+    /// that names it are refused from another window.
+    #[tokio::test]
+    async fn a_backup_job_of_another_window_is_refused() {
+        let fx = fixture().await;
+        let backup = fx
+            .mgr
+            .transfers()
+            .begin(&fx.other.workspace, JobKind::Backup)
+            .unwrap();
+        assert!(fx.mgr.ids_of_other_windows(MAIN).contains(&backup.id));
+        assert_refused(
+            check(&fx.mgr, MAIN, &json!({ "jobId": backup.id })),
+            "backup job from another window",
+        );
+        check(&fx.mgr, OTHER, &json!({ "jobId": backup.id })).unwrap();
+    }
+
     /// A label is compared whole: nothing that merely looks like the owner's passes, and
     /// no label makes the guard panic.
     #[tokio::test]

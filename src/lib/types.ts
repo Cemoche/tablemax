@@ -821,6 +821,8 @@ export interface Capabilities {
   users: boolean;
   /** The Process List; off everywhere until its dialog ships. */
   processes: boolean;
+  /** Back Up Database… (`backup_*`); off everywhere until the backup plan's Task 12. */
+  backup: boolean;
 }
 
 /** Bytes per second moved by a workspace's connections (`workspace_throughput`, #112). */
@@ -884,12 +886,14 @@ export type ExecEvent =
  * What a running transfer reports on its channel: `progress` at most every 200 ms, then
  * exactly one final event (`finished`, `failed` or `cancelled`). `bytes`: written (export)
  * or read (import); `totalBytes`: the file size when known (import); `line`: the file line
- * a failure is about (1 = the first line).
+ * a failure is about (1 = the first line). A backup also sends `step` (what the job is doing,
+ * e.g. "Compressing"; a new step may start its byte count again) and, at the end, `log` (the
+ * dump tool's last stderr lines, password scrubbed); both are absent for an export or an import.
  */
 export type TransferEvent =
-  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null } }
-  | { event: "finished"; data: { rows: number; bytes: number; notes: string[] } }
-  | { event: "failed"; data: { rows: number; line: number | null; error: AppError } }
+  | { event: "progress"; data: { rows: number; bytes: number; totalBytes: number | null; step?: string } }
+  | { event: "finished"; data: { rows: number; bytes: number; notes: string[]; log?: string[] } }
+  | { event: "failed"; data: { rows: number; line: number | null; error: AppError; log?: string[] } }
   | { event: "cancelled"; data: { rows: number } };
 
 /** A started transfer: its job id (for `transferCancel`) and the file, for display only. */
@@ -897,6 +901,95 @@ export interface TransferStart {
   jobId: string;
   fileName: string;
   path: string;
+}
+
+// ---- Database backup (backup/mod.rs; plan 2026-12-08-tablemax-backup-restore-01.md) ----
+
+/** backup/mod.rs ToolKind: which dump program. */
+export type DumpToolKind = "pgDump" | "mysqlDump" | "mariadbDump";
+/** backup/mod.rs Flavor: a server's or a tool's family (a `mysqldump` may be MariaDB's). */
+export type BackupFlavor = "postgres" | "mysql" | "mariadb";
+/** backup/mod.rs ToolSource: an added folder, the PATH, or a known install place. */
+export type DumpToolSource = "folder" | "path" | "known";
+
+/** A usable dump tool. `id` is opaque: the only way to name a tool to the backend. `path`: display only. */
+export interface DumpTool {
+  id: string;
+  kind: DumpToolKind;
+  flavor: BackupFlavor;
+  version: string;
+  path: string;
+  source: DumpToolSource;
+}
+
+/** The Backup Tools settings: added folders (removed by index) and every tool of the last scan. */
+export interface BackupToolsState {
+  folders: string[];
+  tools: DumpTool[];
+}
+
+export type BackupContent = "full" | "schemaOnly" | "dataOnly";
+/** `custom`: pg_dump's archive (PostgreSQL); `plain`: SQL; `sqliteFile`: a SQLite copy. */
+export type BackupFormat = "custom" | "plain" | "sqliteFile";
+
+/** pg_dump options; all off by default. `clean` in `plain` only. */
+export interface PgBackupOptions {
+  noOwner: boolean;
+  noPrivileges: boolean;
+  create: boolean;
+  clean: boolean;
+}
+
+/** mysqldump / mariadb-dump options; `routines` (with triggers) and `singleTransaction` on by default. */
+export interface MySqlBackupOptions {
+  routines: boolean;
+  events: boolean;
+  singleTransaction: boolean;
+  /** MySQL servers only. */
+  gtid: boolean;
+  /** `--databases`; not with selected tables. */
+  createDatabase: boolean;
+}
+
+/**
+ * backup/mod.rs BackupRequest (`deny_unknown_fields`: never add a field here alone). No path:
+ * the tool is `toolId` (null: the backend picks), the file comes from the save dialog.
+ * `database` null: the workspace's current one; `tables` empty: all; `stamp`: local time
+ * `YYYYMMDD-HHMMSS` for the proposed file name.
+ */
+export interface BackupRequest {
+  database: string | null;
+  tables: ObjectRef[];
+  content: BackupContent;
+  format: BackupFormat;
+  gzip: boolean;
+  toolId: string | null;
+  pg: PgBackupOptions;
+  mysql: MySqlBackupOptions;
+  stamp: string;
+}
+
+/** No usable tool for the server: which one and from which version. */
+export interface MissingTool {
+  kind: DumpToolKind;
+  minVersion: string;
+  serverVersion: string;
+}
+
+/**
+ * What a backup would do, built by the backend. `command` holds placeholders
+ * (`<password file>`, `<output file>`), never a secret. SQLite: `flavor`, `tool` and `command`
+ * are null. No tool: `missing`.
+ */
+export interface BackupPreview {
+  serverVersion: string;
+  flavor: BackupFlavor | null;
+  tool: DumpTool | null;
+  alternatives: DumpTool[];
+  warnings: string[];
+  command: string | null;
+  fileName: string;
+  missing: MissingTool | null;
 }
 
 /** transfer/formats.rs LineBreak: the line break after each CSV record. */

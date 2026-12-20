@@ -827,6 +827,10 @@ pub struct Capabilities {
     /// The Process List (`processes::*`). Off everywhere until the dialog ships; the
     /// backend does not read it (it refuses by dialect).
     pub processes: bool,
+    /// Back Up Database… (`backup/`). Off everywhere until Task 12 of the backup plan
+    /// (`2026-12-08-tablemax-backup-restore-01.md`) turns it on for PostgreSQL, MySQL,
+    /// MariaDB and SQLite; the backend does not read it (it refuses a document session).
+    pub backup: bool,
 }
 
 /// Structure editing is offered once the task that ships it for a driver turns its arm on
@@ -864,6 +868,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         diagrams: true,
         users: false,
         processes: false,
+        backup: false,
     };
     match kind {
         DriverKind::Postgres => Capabilities {
@@ -915,6 +920,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             diagrams: false,
             users: false,
             processes: false,
+            backup: false,
         },
         DriverKind::Redis => Capabilities {
             key_value: true,
@@ -931,6 +937,7 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             diagrams: false,
             users: false,
             processes: false,
+            backup: false,
         },
     }
 }
@@ -1277,6 +1284,11 @@ mod tests {
                 structure_editing_ready(kind),
                 "{kind:?}"
             );
+        }
+        // Backup: off for every engine until Task 12 of the backup plan turns it on for
+        // PostgreSQL, MySQL, MariaDB and SQLite.
+        for kind in all_kinds() {
+            assert!(!capabilities(kind).backup, "{kind:?}");
         }
         assert!(!structure_editing_ready(DriverKind::SqlServer));
         assert!(!structure_editing_ready(DriverKind::ClickHouse));

@@ -563,6 +563,8 @@ test("an import or export in flight asks; a finished one does not", async () => 
     line: null,
     error: null,
     notes: [],
+    step: null,
+    log: [],
     startedAt: 0,
     endedAt: null,
     cancelling: false,

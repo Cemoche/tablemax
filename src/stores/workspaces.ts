@@ -554,6 +554,7 @@ const noCapabilities: Capabilities = {
   diagrams: false,
   users: false,
   processes: false,
+  backup: false,
 };
 
 /**
@@ -590,6 +591,8 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     // Off until the Users and Privileges dialog is complete (user management étape 1).
     users: false,
     processes: false,
+    // Off until the backup plan's Task 12.
+    backup: false,
   };
 }
 
@@ -609,6 +612,7 @@ export const documentCapabilities: Capabilities = {
   diagrams: false,
   users: false,
   processes: false,
+  backup: false,
 };
 
 /** The capabilities of a key-value connection (mirror of `driver::capabilities(Redis)`). */
@@ -627,6 +631,7 @@ export const keyValueCapabilities: Capabilities = {
   diagrams: false,
   users: false,
   processes: false,
+  backup: false,
 };
 
 /**

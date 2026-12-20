@@ -84,6 +84,7 @@ import type {
 import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { CsvPick, ExportRequest, ImportRequest, TransferEvent, TransferStart } from "./types";
+import type { BackupPreview, BackupRequest, BackupToolsState, DumpTool } from "./types";
 import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
@@ -263,6 +264,92 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
 });
 
+// transfer/mod.rs transfer_event_serde_shape: a backup's step and tool log (absent for an
+// export or an import, so optional here).
+test("TransferEvent with a step and a log (backup)", () => {
+  const events: TransferEvent[] = [
+    JSON.parse('{"event":"progress","data":{"rows":0,"bytes":4096,"totalBytes":8192,"step":"Compressing"}}'),
+    JSON.parse('{"event":"finished","data":{"rows":0,"bytes":10,"notes":[],"log":["pg_dump: dumping contents of table \\"public.t\\""]}}'),
+    JSON.parse('{"event":"failed","data":{"rows":0,"line":null,"error":{"kind":"auth","message":"password refused"},"log":["a","b"]}}'),
+  ];
+  const [progress, finished, failed] = events;
+  if (progress.event === "progress") expect(progress.data.step).toBe("Compressing");
+  if (finished.event === "finished") expect(finished.data.log).toEqual(['pg_dump: dumping contents of table "public.t"']);
+  if (failed.event === "failed") expect(failed.data.log).toEqual(["a", "b"]);
+  expect(events.every((e) => e.data.rows === 0)).toBe(true);
+});
+
+// backup/mod.rs dump_tool_serde_shape and backup_preview_serde_shape (same JSON).
+test("DumpTool, BackupToolsState and BackupPreview fixtures", () => {
+  const tool: DumpTool = JSON.parse(
+    '{"id":"0123456789abcdef","kind":"pgDump","flavor":"postgres","version":"16.2","path":"/usr/lib/postgresql/16/bin/pg_dump","source":"known"}',
+  );
+  expect(tool).toEqual({
+    id: "0123456789abcdef",
+    kind: "pgDump",
+    flavor: "postgres",
+    version: "16.2",
+    path: "/usr/lib/postgresql/16/bin/pg_dump",
+    source: "known",
+  } satisfies DumpTool);
+  const kinds: DumpTool["kind"][] = ["pgDump", "mysqlDump", "mariadbDump"];
+  const flavors: DumpTool["flavor"][] = ["postgres", "mysql", "mariadb"];
+  const sources: DumpTool["source"][] = ["folder", "path", "known"];
+  expect([kinds, flavors, sources].map((l) => l.length)).toEqual([3, 3, 3]);
+  const state: BackupToolsState = { folders: ["/opt/pg/bin"], tools: [tool] };
+  expect(Object.keys(state)).toEqual(["folders", "tools"]);
+  const preview: BackupPreview = JSON.parse(
+    `{"serverVersion":"16.4","flavor":"postgres","tool":${JSON.stringify(tool)},"alternatives":[],"warnings":["w"],"command":"pg_dump --file='<output file>'","fileName":"shop-20261220-101500.dump","missing":null}`,
+  );
+  expect(preview).toEqual({
+    serverVersion: "16.4",
+    flavor: "postgres",
+    tool,
+    alternatives: [],
+    warnings: ["w"],
+    command: "pg_dump --file='<output file>'",
+    fileName: "shop-20261220-101500.dump",
+    missing: null,
+  } satisfies BackupPreview);
+  const missing: BackupPreview = {
+    ...preview,
+    flavor: null,
+    tool: null,
+    command: null,
+    missing: { kind: "pgDump", minVersion: "16", serverVersion: "16.4" },
+  };
+  expect(missing.missing?.minVersion).toBe("16");
+});
+
+// backup/mod.rs backup_request_defaults reads this JSON ("every field, as the window sends it").
+test("BackupRequest fixture", () => {
+  const request: BackupRequest = {
+    database: null,
+    tables: [{ schema: "public", name: "orders" }],
+    content: "schemaOnly",
+    format: "plain",
+    gzip: true,
+    toolId: "0123456789abcdef",
+    pg: { noOwner: true, noPrivileges: true, create: true, clean: true },
+    mysql: { routines: false, events: true, singleTransaction: false, gtid: true, createDatabase: true },
+    stamp: "20261220-101500",
+  };
+  expect(JSON.parse(JSON.stringify(request))).toEqual({
+    database: null,
+    tables: [{ schema: "public", name: "orders" }],
+    content: "schemaOnly",
+    format: "plain",
+    gzip: true,
+    toolId: "0123456789abcdef",
+    pg: { noOwner: true, noPrivileges: true, create: true, clean: true },
+    mysql: { routines: false, events: true, singleTransaction: false, gtid: true, createDatabase: true },
+    stamp: "20261220-101500",
+  });
+  const contents: BackupRequest["content"][] = ["full", "schemaOnly", "dataOnly"];
+  const formats: BackupRequest["format"][] = ["custom", "plain", "sqliteFile"];
+  expect([contents.length, formats.length]).toEqual([3, 3]);
+});
+
 // Literal JSON of the Rust serde test explain_wire_names (driver/mongo/explain.rs).
 test("ExplainResult fixture", () => {
   const r: ExplainResult = JSON.parse(
@@ -401,7 +488,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
       '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
-      '"users":false,"processes":false}}',
+      '"users":false,"processes":false,"backup":false}}',
   );
   expect(info.dialect).toBe("sqlite");
   // #768: the opaque target a table tab records and sends back with its commits.
@@ -423,6 +510,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     diagrams: false,
     users: false,
     processes: false,
+    // Off everywhere until the backup plan's Task 12.
+    backup: false,
   });
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
