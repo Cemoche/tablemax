@@ -722,6 +722,124 @@ async fn two_guards_on_an_empty_table_neither_wait_nor_deadlock() {
     }
 }
 
+/// The locks `c`'s session holds in the current database, but the database's own, as
+/// `(resource_type, request_mode)`, sorted.
+async fn held_locks(c: &mut Raw) -> Vec<(String, String)> {
+    let mut held: Vec<(String, String)> = c
+        .simple_query(
+            "SELECT resource_type, request_mode FROM sys.dm_tran_locks \
+             WHERE request_session_id = @@SPID AND resource_database_id = DB_ID() \
+             AND resource_type <> N'DATABASE'",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let text = |i: usize| r.get::<&str, _>(i).unwrap_or_default().trim().to_owned();
+            (text(0), text(1))
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// Ends `c`'s open transaction with `sql` (an `UPDATE`) then `COMMIT`; the server's error,
+/// if any (1205 for a deadlock victim).
+async fn change_then_commit(c: &mut Raw, sql: &str) -> Result<(), String> {
+    let done = match c.simple_query(format!("{sql}; COMMIT TRANSACTION")).await {
+        Ok(stream) => stream.into_results().await.map(drop),
+        Err(e) => Err(e),
+    };
+    done.map_err(|e| format!("{sql}: {e}"))
+}
+
+/// #951: on a table with rows the guard holds no row lock, only the table's intent-shared
+/// lock: a commit never holds a row it does not change, so two commits that both passed the
+/// guard and then change the same row (or each other's first rows) wait for each other
+/// instead of deadlocking (error 1205). The reads that held the first row (`S`, then `U`)
+/// each deadlocked one of these pairs.
+#[tokio::test]
+async fn two_guards_then_changes_of_the_same_rows_wait_instead_of_deadlocking() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        f.run(ORDERS).await;
+        let s = session(url).await;
+        let g = guard(&s.table_info(&f.obj("orders")).await.unwrap());
+        let table = format!("{}.orders", f.q);
+        for (row_a, row_b) in [(1, 1), (2, 1), (1, 2)] {
+            let (mut a, mut b) = (raw(url).await, raw(url).await);
+            for c in [&mut a, &mut b] {
+                run(c, "SET LOCK_TIMEOUT 20000; BEGIN TRANSACTION").await;
+            }
+            // Both pass the guard before either changes anything (the barrier).
+            assert_eq!(run_guard(&mut a, &g).await.unwrap(), 1);
+            let second = run_guard(&mut b, &g).await;
+            assert_eq!(second.as_ref().ok(), Some(&1), "the second guard: {second:?}");
+            let mut other = raw(url).await;
+            waits(&mut other, &format!("DROP TABLE {table}")).await;
+            waits(&mut other, &format!("ALTER TABLE {table} ADD extra int NULL")).await;
+            let update = |row: i64, note: &str| {
+                format!("UPDATE {table} SET note = N'{note}' WHERE id = {row}")
+            };
+            let (sql_a, sql_b) = (update(row_a, "by a"), update(row_b, "by b"));
+            let (ra, rb) = tokio::time::timeout(Duration::from_secs(40), async {
+                tokio::join!(
+                    change_then_commit(&mut a, &sql_a),
+                    change_then_commit(&mut b, &sql_b)
+                )
+            })
+            .await
+            .expect("both commits end");
+            assert_eq!((ra, rb), (Ok(()), Ok(())), "rows {row_a} and {row_b}");
+        }
+        f.drop_all().await;
+    }
+}
+
+/// #951: on a table with rows the guard holds the table's intent-shared lock and no row or
+/// page lock, so a first row another transaction holds does not make it wait.
+#[tokio::test]
+async fn guard_holds_no_row_and_does_not_wait_for_a_held_first_row() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        f.run(ORDERS).await;
+        let s = session(url).await;
+        let g = guard(&s.table_info(&f.obj("orders")).await.unwrap());
+        let mut holder = raw(url).await;
+        run(
+            &mut holder,
+            &format!("BEGIN TRANSACTION; UPDATE {}.orders SET note = N'held' WHERE id = 1", f.q),
+        )
+        .await;
+        let mut guarded = raw(url).await;
+        run(&mut guarded, "SET LOCK_TIMEOUT 500; BEGIN TRANSACTION").await;
+        let found = run_guard(&mut guarded, &g).await;
+        assert_eq!(found.as_ref().ok(), Some(&1), "{found:?}");
+        let held = held_locks(&mut guarded).await;
+        let rows: Vec<_> = held.iter().filter(|(kind, _)| ["KEY", "RID", "PAGE"].contains(&kind.as_str())).collect();
+        assert!(rows.is_empty(), "the guard holds rows or pages: {held:?}");
+        let object = format!("{}.orders", f.q).replace('\'', "''");
+        let on_table = scalar(
+            &mut guarded,
+            &format!(
+                "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE request_session_id = @@SPID \
+                 AND resource_type = N'OBJECT' AND resource_database_id = DB_ID() \
+                 AND resource_associated_entity_id = OBJECT_ID(N'{object}') AND request_mode = N'IS'"
+            ),
+        )
+        .await;
+        assert_eq!(on_table, 1, "the guard's intent-shared table lock: {held:?}");
+        run(&mut guarded, "ROLLBACK TRANSACTION").await;
+        run(&mut holder, "ROLLBACK TRANSACTION").await;
+        f.drop_all().await;
+    }
+}
+
 #[tokio::test]
 async fn lock_wait_is_bounded_and_cancel_during_apply_rolls_back() {
     let Some(urls) = mssql_urls() else { return };
