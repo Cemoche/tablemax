@@ -98,7 +98,12 @@ use crate::traffic::{RateWindow, Throughput, Totals, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
+mod backup_target;
 mod board_sessions;
+
+pub use backup_target::{
+    BACKUP_DATABASE_NOT_FOUND, BACKUP_NEEDS_DATABASE, BACKUP_NOT_SUPPORTED, BackupTarget,
+};
 pub use board_sessions::{BOARD_QUERY_RUNNING, BOARD_SESSION_CLOSED, MAX_BOARD_SESSIONS};
 
 /// `changes_apply` while another commit of the same workspace is running.
@@ -154,7 +159,7 @@ pub const CANCEL_REQUEST_TIMED_OUT: &str = "cancel request timed out";
 const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
-pub const SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// `open_workspace_for` on a connection another window holds (open, or being opened).
 pub const OPEN_IN_OTHER_WINDOW: &str = "This connection is open in another window.";
@@ -12257,7 +12262,7 @@ mod tests {
     }
 
     /// A reconnect checks the saved connection's identity before it waits for the
-    /// workspace's reconnect lock (and, through SSH, a tunnel reopen of up to 30 s). The
+    /// workspace's reconnect lock (and, through SSH, a tunnel reopen of up to 45 s). The
     /// connection edited to another server meanwhile must not have its new password read
     /// and sent to the server the workspace is on: the check runs again right before the
     /// keyring read.
@@ -12495,10 +12500,15 @@ mod tests {
             (ErrorKind::Connection, "ssh connection timed out")
         );
         assert_eq!(start.elapsed(), SSH_OPEN_TIMEOUT);
-        assert_eq!(SSH_OPEN_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(SSH_OPEN_TIMEOUT, Duration::from_secs(45));
         // The tunnel's own deadline (connect, key exchange, authentication) comes first,
-        // with its more precise error.
-        assert!(tunnel::HANDSHAKE_TIMEOUT + Duration::from_secs(5) <= SSH_OPEN_TIMEOUT);
+        // with its more precise error, even after the search for an agent (#549).
+        assert!(
+            crate::ssh::agent::SEARCH_TIMEOUT
+                + tunnel::HANDSHAKE_TIMEOUT
+                + Duration::from_secs(5)
+                <= SSH_OPEN_TIMEOUT
+        );
         // A result within the bound passes through untouched.
         let ok = with_ssh_timeout(async { Ok::<_, AppError>(7) }).await;
         assert_eq!(ok.unwrap(), 7);

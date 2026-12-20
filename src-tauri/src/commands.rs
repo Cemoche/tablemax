@@ -9,6 +9,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::backup::{self, BackupPreview, BackupRequest, BackupState, BackupToolsState};
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
@@ -891,6 +892,51 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
 #[tauri::command]
 pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -> AppResult<()> {
     state.transfers().cancel(&job_id).await
+}
+
+/// The "Backup tools" settings: the folders the user added and every dump tool a new scan
+/// finds (backup plan Task 6).
+#[tauri::command]
+pub async fn backup_tools(backup: State<'_, BackupState>) -> AppResult<BackupToolsState> {
+    backup.tools_state().await
+}
+
+/// Opens the native folder dialog (from Rust: no path comes from the webview) over the
+/// calling window; the folder picked is added when it holds a dump tool (`Invalid`
+/// otherwise), then everything is scanned again. `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn backup_tools_add_folder(
+    window: tauri::Window,
+    backup: State<'_, BackupState>,
+) -> AppResult<Option<BackupToolsState>> {
+    // Before the dialog: without the run folder no tool can be probed.
+    backup.run_dir()?;
+    let Some(dir) = dialog::pick_folder(&window).await? else {
+        return Ok(None);
+    };
+    backup.add_folder(dir).await.map(Some)
+}
+
+/// Removes the added folder at `index` (`NotFound` when there is none), then scans again.
+#[tauri::command]
+pub async fn backup_tools_remove_folder(
+    backup: State<'_, BackupState>,
+    index: usize,
+) -> AppResult<BackupToolsState> {
+    backup.remove_folder(index).await
+}
+
+/// What a backup of `workspace_id` would do (`backup::preview`): the tool picked, the
+/// warnings, the command line (placeholders, no secret, the session's pinned TLS mode) and
+/// the proposed file name. Reads no keyring and starts nothing.
+#[tauri::command]
+pub async fn backup_preview(
+    state: State<'_, SessionManager>,
+    backup: State<'_, BackupState>,
+    workspace_id: String,
+    request: BackupRequest,
+) -> AppResult<BackupPreview> {
+    backup::preview::preview(&state, &backup, &workspace_id, &request).await
 }
 
 /// Exports rows to a file chosen in the native save dialog, which this command opens (no

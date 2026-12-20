@@ -19,16 +19,39 @@
 //!     later; an older `pg_dump` is refused), MySQL and MariaDB tools are refused (they
 //!     cannot check against the system's roots by a flag).
 //!   - `VerifyFull` through the SSH relay: refused for MySQL and MariaDB (the tool dials
-//!     `127.0.0.1` and would check the certificate against that name); `pg_dump` keeps
+//!     `127.0.0.1`: MySQL's would check the certificate against that name, MariaDB's
+//!     Connector/C 3.4 checks no name at all on a loopback address); `pg_dump` keeps
 //!     `host=<name>` for the check and dials `hostaddr=` (the relay).
 //!   - A MySQL `mysqldump` older than 5.7.11 has no `--ssl-mode`: refused.
-//!   - `Require` with a MariaDB tool: MariaDB's Connector/C refuses a server without TLS
-//!     only when it checks the certificate (or a fingerprint); `--ssl` alone falls back to
-//!     clear text when the server (or someone on the path) offers no TLS. So `Require` is
-//!     made stricter, `--ssl --ssl-verify-server-cert --ssl-ca=<CA>`, when the connection has
-//!     a CA file and no SSH relay (whose `127.0.0.1` fails the name check), and refused
-//!     otherwise. MySQL's `mysqldump` (`--ssl-mode=REQUIRED`) has no such gap: picking it
-//!     is the tool choice's business (`tools::choose`), not this file's.
+//!   - `Require` with a MariaDB tool (#974; a `Prefer` session that negotiated TLS is pinned
+//!     to it): MariaDB's Connector/C refuses a server without TLS only when it checks the
+//!     certificate (`--ssl-verify-server-cert`, or a fingerprint: "SSL is required, but the
+//!     server does not support it", `send_client_reply_packet` in `plugins/auth/my_auth.c`);
+//!     `--ssl` alone falls back to clear text when the server (or someone on the path)
+//!     offers no TLS. So `Require` is always made stricter, `--ssl --ssl-verify-server-cert`
+//!     (with `--ssl-ca=<CA>` when the connection has one), and refused where that check
+//!     cannot pass for a certificate the app's `Require` accepts:
+//!     - a tool before 11.4 (Connector/C 3.3 and older) checks the chain against the CA
+//!       and the host name: it needs a CA file and no SSH relay (whose `127.0.0.1` fails
+//!       the name check);
+//!     - a tool 11.4 or later (Connector/C 3.4, "zero-configuration TLS") with no CA file
+//!       uses the system's roots, and accepts a certificate they refuse (self-signed, other
+//!       name) when a MariaDB server 11.4 or later proves it during the login (a hash of
+//!       the password hash, the scramble and the certificate's fingerprint, sent with the
+//!       OK packet; password plugins only: `mysql_native_password`, `ed25519`, `parsec`).
+//!       So without a CA and without SSH it is refused unless the server is MariaDB 11.4
+//!       or later; a login that cannot prove it (another plugin, an empty password) is
+//!       refused by the tool itself, never run in clear text;
+//!     - through the SSH relay, Connector/C 3.4 treats `127.0.0.1` as local: from 3.4.2
+//!       (MariaDB 11.4.4) no host name is checked there and the chain only with a CA file,
+//!       which is the app's `Require` with TLS still enforced; 3.4.0 and 3.4.1 (11.4.1 to
+//!       11.4.3) still check the name there, and the tool refuses a certificate that does
+//!       not name `127.0.0.1`.
+//!
+//!     MySQL's `mysqldump` (`--ssl-mode=REQUIRED`) has no such gap, but it does not dump
+//!     MariaDB faithfully (no history of system-versioned tables, MariaDB-only objects): it
+//!     stays an alternative the user picks (`tools::choose` ranks it last, with a warning),
+//!     never a silent replacement.
 //!   - A MariaDB tool older than 10.2 (before Connector/C) is refused when TLS must be
 //!     checked (`VerifyFull`, or `Require` made stricter). `Prefer` keeps its fallback, as
 //!     the app's `Prefer` does.
@@ -126,6 +149,10 @@ const MYSQL_SSL_MODE_SINCE: Version = v(5, 7, 11);
 /// MariaDB's clients use Connector/C from 10.2, which refuses a server without TLS when it
 /// checks the server certificate (never for `--ssl` alone).
 const MARIADB_TLS_ENFORCED_SINCE: Version = v(10, 2, 0);
+/// MariaDB's clients and servers from 11.4 (Connector/C 3.4): without a CA file the client
+/// accepts a certificate the server proves during a password login (zero-configuration TLS),
+/// and checks no host name on `127.0.0.1` (the SSH relay).
+const MARIADB_ZERO_CONFIG_TLS_SINCE: Version = v(11, 4, 0);
 /// The oldest `pg_dump` used: libpq's `gssencmode` appeared in 12.
 pub const PG_DUMP_MIN_MAJOR: u32 = 12;
 /// libpq's `sslrootcert=system` appeared in 16.
@@ -420,19 +447,7 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
         ));
     }
     let ca = tls_file(&ssl.ca_file, "CA certificate")?;
-    let mut a: Vec<OsString> = Vec::new();
-    let mut mode = mode;
-    if i.tool_flavor != Flavor::Mysql && mode == SslMode::Require {
-        // `--ssl` alone falls back to clear text: only a checked certificate enforces TLS.
-        if ca.is_none() || i.endpoint.relay.is_some() {
-            return Err(invalid(format!(
-                "{tool} refuses a server without TLS only when it checks the server \
-                 certificate: set a CA certificate file for this connection and connect \
-                 without SSH, or add MySQL's mysqldump"
-            )));
-        }
-        mode = SslMode::VerifyFull;
-    }
+    let through_ssh = i.endpoint.relay.is_some();
     if mode == SslMode::VerifyFull {
         if ca.is_none() {
             return Err(invalid(format!(
@@ -440,13 +455,14 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
                  certificates: set a CA certificate file for this connection"
             )));
         }
-        if i.endpoint.relay.is_some() {
+        if through_ssh {
             return Err(invalid(format!(
                 "{tool} cannot check the server's name through the SSH tunnel: connect \
                  without SSH for this backup"
             )));
         }
     }
+    let mut a: Vec<OsString> = Vec::new();
     match i.tool_flavor {
         Flavor::Mysql => {
             if i.tool_version < MYSQL_SSL_MODE_SINCE {
@@ -467,12 +483,16 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
             );
         }
         _ => {
-            if mode == SslMode::VerifyFull && i.tool_version < MARIADB_TLS_ENFORCED_SINCE {
+            let checked = matches!(mode, SslMode::Require | SslMode::VerifyFull);
+            if checked && i.tool_version < MARIADB_TLS_ENFORCED_SINCE {
                 return Err(invalid(format!(
                     "{tool} {} cannot be made to refuse a connection without TLS \
                      (10.2 or later is needed)",
                     i.tool_version
                 )));
+            }
+            if mode == SslMode::Require {
+                mariadb_require_check(i, tool, ca.is_some())?;
             }
             match mode {
                 SslMode::Disable => a.push("--skip-ssl".into()),
@@ -480,19 +500,19 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
                     a.push("--ssl".into());
                     a.push("--skip-ssl-verify-server-cert".into());
                 }
-                SslMode::VerifyFull => {
+                // `--ssl` alone falls back to clear text: only a checked certificate
+                // enforces TLS.
+                SslMode::Require | SslMode::VerifyFull => {
                     a.push("--ssl".into());
                     a.push("--ssl-verify-server-cert".into());
                 }
-                SslMode::Require | SslMode::VerifyCa => {
-                    unreachable!("refused or made stricter above")
-                }
+                SslMode::VerifyCa => unreachable!("refused above"),
             }
         }
     }
-    if mode == SslMode::VerifyFull
-        && let Some(ca) = ca
-    {
+    let checks_certificate =
+        mode == SslMode::VerifyFull || (mode == SslMode::Require && i.tool_flavor != Flavor::Mysql);
+    if checks_certificate && let Some(ca) = ca {
         a.push(format!("--ssl-ca={ca}").into());
     }
     if mode != SslMode::Disable
@@ -502,6 +522,35 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
         a.push(format!("--ssl-key={key}").into());
     }
     Ok(a)
+}
+
+/// `Require` with a MariaDB tool is kept by `--ssl-verify-server-cert` (the only way it
+/// refuses a server without TLS): refused where that check cannot pass for a certificate
+/// the app's `Require` accepts (module docs).
+fn mariadb_require_check(i: &ArgsInput, tool: &str, with_ca: bool) -> AppResult<()> {
+    let through_ssh = i.endpoint.relay.is_some();
+    if i.tool_version < MARIADB_ZERO_CONFIG_TLS_SINCE {
+        if with_ca && !through_ssh {
+            return Ok(());
+        }
+        return Err(invalid(format!(
+            "{tool} {} refuses a server without TLS only when it checks the server \
+             certificate against a CA certificate file, and not through SSH: set a CA \
+             certificate file for this connection and connect without SSH, or add \
+             mariadb-dump 11.4 or later, or MySQL's mysqldump",
+            i.tool_version
+        )));
+    }
+    let proves_its_certificate =
+        i.server.flavor == Flavor::Mariadb && i.server.version >= MARIADB_ZERO_CONFIG_TLS_SINCE;
+    if with_ca || through_ssh || proves_its_certificate {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{tool} checks the server certificate, and without a CA certificate file only a \
+         MariaDB server 11.4 or later can prove it: set a CA certificate file for this \
+         connection"
+    )))
 }
 
 /// The arguments of `mysqldump` or `mariadb-dump` (MySQL's or MariaDB's options after
@@ -1217,10 +1266,10 @@ mod tests {
     );
 
     /// (app mode, CA file, through the relay, tool version) → the TLS arguments, or a
-    /// refusal containing the text.
-    fn check_tls_rows(flavor: Flavor, rows: &[TlsRow]) {
+    /// refusal containing the text, for a server of the tool's family (`server_major`.4).
+    fn check_tls_rows(flavor: Flavor, server_major: u32, rows: &[TlsRow]) {
         for (mode, with_ca, through, version, want) in rows {
-            let mut c = Case::my(flavor, *version, flavor, 8);
+            let mut c = Case::my(flavor, *version, flavor, server_major);
             c.ssl = ssl(*mode, *with_ca);
             if *through {
                 c.endpoint.relay = relay();
@@ -1286,7 +1335,7 @@ mod tests {
             (Require, false, false, v(5, 7, 10), Err("too old")),
             (Disable, false, false, v(5, 6, 51), Err("too old")),
         ];
-        check_tls_rows(Flavor::Mysql, rows);
+        check_tls_rows(Flavor::Mysql, 8, rows);
     }
 
     #[test]
@@ -1294,14 +1343,15 @@ mod tests {
         use SslMode::*;
         let new = v(11, 4, 2);
         let unchecked: &[&str] = &["--ssl", "--skip-ssl-verify-server-cert"];
+        // A MariaDB 10.11 server: no zero-configuration proof (`mariadb_require_rules`).
         let rows: &[TlsRow] = &[
             (Disable, true, false, new, Ok(&["--skip-ssl"])),
             (Disable, false, false, v(10, 1, 48), Ok(&["--skip-ssl"])),
             (Prefer, false, false, new, Ok(unchecked)),
             (Prefer, true, true, new, Ok(unchecked)),
             // `--ssl` alone falls back to clear text when the server offers no TLS
-            // (Connector/C fails only when it checks the certificate): Require is checked
-            // against the CA when there is one, refused otherwise.
+            // (Connector/C fails only when it checks the certificate): Require is checked,
+            // or refused.
             (
                 Require,
                 false,
@@ -1309,13 +1359,7 @@ mod tests {
                 v(10, 2, 0),
                 Err("checks the server certificate"),
             ),
-            (
-                Require,
-                false,
-                false,
-                new,
-                Err("checks the server certificate"),
-            ),
+            (Require, false, false, new, Err("set a CA certificate file")),
             (
                 Require,
                 true,
@@ -1328,7 +1372,7 @@ mod tests {
                 true,
                 true,
                 new,
-                Err("checks the server certificate"),
+                Ok(&["--ssl", "--ssl-verify-server-cert", "CA"]),
             ),
             (
                 VerifyFull,
@@ -1352,12 +1396,170 @@ mod tests {
             // Prefer may fall back to clear text in the app too.
             (Prefer, false, false, v(10, 1, 48), Ok(unchecked)),
         ];
-        check_tls_rows(Flavor::Mariadb, rows);
+        check_tls_rows(Flavor::Mariadb, 10, rows);
+    }
+
+    /// `Require` with a MariaDB tool (#974): (tool, server, CA file, through the relay) →
+    /// the TLS arguments, or a refusal containing the text.
+    #[test]
+    fn mariadb_require_rules() {
+        let verify: &[&str] = &["--ssl", "--ssl-verify-server-cert"];
+        let verify_ca: &[&str] = &["--ssl", "--ssl-verify-server-cert", "CA"];
+        let maria = |major, minor| server(Flavor::Mariadb, major, minor);
+        type Row = (
+            Version,
+            ServerVersion,
+            bool,
+            bool,
+            Result<&'static [&'static str], &'static str>,
+        );
+        let rows: Vec<Row> = vec![
+            // 11.4 tools: a MariaDB 11.4+ server proves its certificate during the login.
+            (v(11, 4, 2), maria(11, 4), false, false, Ok(verify)),
+            (v(11, 8, 1), maria(12, 0), false, false, Ok(verify)),
+            (v(12, 0, 2), maria(11, 4), true, false, Ok(verify_ca)),
+            // An older server or MySQL does not: a CA file is needed without SSH.
+            (
+                v(11, 4, 2),
+                maria(10, 11),
+                false,
+                false,
+                Err("set a CA certificate file"),
+            ),
+            (
+                v(11, 4, 2),
+                server(Flavor::Mysql, 8, 4),
+                false,
+                false,
+                Err("set a CA certificate file"),
+            ),
+            (v(11, 4, 2), maria(10, 11), true, false, Ok(verify_ca)),
+            // Through SSH, Connector/C 3.4 checks no name on 127.0.0.1, TLS stays required.
+            (v(11, 4, 5), maria(10, 11), false, true, Ok(verify)),
+            (v(11, 4, 5), maria(11, 4), false, true, Ok(verify)),
+            (v(11, 4, 5), maria(10, 6), true, true, Ok(verify_ca)),
+            // Before 11.4: the chain against a CA file and the host name, so no SSH.
+            (v(10, 11, 7), maria(11, 4), true, false, Ok(verify_ca)),
+            (
+                v(11, 3, 2),
+                maria(11, 4),
+                false,
+                false,
+                Err("mariadb-dump 11.4 or later"),
+            ),
+            (
+                v(10, 11, 7),
+                maria(11, 4),
+                true,
+                true,
+                Err("connect without SSH"),
+            ),
+            (
+                v(10, 11, 7),
+                maria(11, 4),
+                false,
+                true,
+                Err("set a CA certificate file"),
+            ),
+            (
+                v(10, 1, 48),
+                maria(11, 4),
+                true,
+                false,
+                Err("10.2 or later"),
+            ),
+        ];
+        for (tool, server, with_ca, through, want) in rows {
+            let mut c = Case::my(Flavor::Mariadb, tool, Flavor::Mariadb, 11);
+            c.server = server.clone();
+            c.ssl = ssl(SslMode::Require, with_ca);
+            if through {
+                c.endpoint.relay = relay();
+            }
+            let got = mysql_tls_args(&c.input()).map(strings);
+            let what = format!(
+                "{tool} on {:?} {} ca={with_ca} relay={through}",
+                server.flavor, server.version
+            );
+            match want {
+                Ok(args) => {
+                    let ca = format!("--ssl-ca={}", abs("ca.pem"));
+                    let want: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            if *a == "CA" {
+                                ca.clone()
+                            } else {
+                                a.to_string()
+                            }
+                        })
+                        .collect();
+                    assert_eq!(got.unwrap(), want, "{what}");
+                }
+                Err(needle) => {
+                    let e = got.expect_err(&what);
+                    assert!(e.message.contains(needle), "{what}: {:?}", e.message);
+                }
+            }
+        }
+    }
+
+    /// Whatever the tool, server, CA file and route: a mode that promises TLS never gets
+    /// arguments that can fall back to clear text.
+    #[test]
+    fn required_tls_never_falls_back() {
+        let tools = [
+            (Flavor::Mariadb, v(10, 1, 48)),
+            (Flavor::Mariadb, v(10, 2, 0)),
+            (Flavor::Mariadb, v(10, 11, 7)),
+            (Flavor::Mariadb, v(11, 3, 2)),
+            (Flavor::Mariadb, v(11, 4, 0)),
+            (Flavor::Mariadb, v(11, 8, 2)),
+            (Flavor::Mysql, v(5, 7, 10)),
+            (Flavor::Mysql, v(8, 0, 36)),
+            (Flavor::Mysql, v(8, 4, 3)),
+        ];
+        let servers = [
+            server(Flavor::Mariadb, 10, 11),
+            server(Flavor::Mariadb, 11, 4),
+            server(Flavor::Mysql, 8, 4),
+        ];
+        for (flavor, version) in tools {
+            for srv in &servers {
+                for mode in [SslMode::Require, SslMode::VerifyFull] {
+                    for (with_ca, through) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let mut c = Case::my(flavor, version, Flavor::Mariadb, 11);
+                        c.server = srv.clone();
+                        c.ssl = ssl(mode, with_ca);
+                        if through {
+                            c.endpoint.relay = relay();
+                        }
+                        let Ok(a) = c.my_args() else { continue };
+                        let what = format!(
+                            "{flavor:?} {version} {mode:?} ca={with_ca} relay={through}: {a:?}"
+                        );
+                        assert!(!a.iter().any(|s| s.starts_with("--skip-ssl")), "{what}");
+                        match flavor {
+                            Flavor::Mysql => assert!(
+                                a.iter().any(|s| s == "--ssl-mode=REQUIRED"
+                                    || s == "--ssl-mode=VERIFY_IDENTITY"),
+                                "{what}"
+                            ),
+                            _ => {
+                                assert!(a.iter().any(|s| s == "--ssl-verify-server-cert"), "{what}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn mariadb_require_needs_a_checked_certificate() {
-        let mut c = Case::my(Flavor::Mariadb, v(11, 4, 2), Flavor::Mariadb, 11);
+        let mut c = Case::my(Flavor::Mariadb, v(10, 11, 7), Flavor::Mariadb, 11);
         c.ssl = ssl(SslMode::Require, false);
         refused(c.my_args(), "checks the server certificate");
         c.ssl = ssl(SslMode::Require, true);
@@ -1367,6 +1569,12 @@ mod tests {
         assert!(a.contains(&format!("--ssl-ca={}", abs("ca.pem"))));
         c.endpoint.relay = relay();
         refused(c.my_args(), "checks the server certificate");
+        // An 11.4 tool keeps it through the relay, the certificate checked as far as
+        // Connector/C does on a loopback address.
+        c.version = v(11, 4, 5);
+        let a = c.my_args().unwrap();
+        assert!(a.contains(&"--ssl-verify-server-cert".to_string()), "{a:?}");
+        assert_eq!(a[1..3], ["--host=127.0.0.1", "--port=40123"]);
         // MySQL's tool has a real REQUIRED mode, without a CA and through the relay.
         let mut c = Case::my(Flavor::Mysql, v(8, 4, 3), Flavor::Mariadb, 11);
         c.ssl = ssl(SslMode::Require, false);
@@ -1394,9 +1602,21 @@ mod tests {
                 .unwrap()
                 .contains(&"--ssl-mode=REQUIRED".to_string())
         );
+        // MariaDB: the session's `Prefer` becomes a checked certificate, never `--ssl` alone
+        // (#974: an 11.4 tool on an 11.4 server needs no CA file; an older tool does).
         let mut c = Case::my(Flavor::Mariadb, v(11, 4, 2), Flavor::Mariadb, 11);
         c.recorded = TlsState::Unverified;
+        let a = c.my_args().unwrap();
+        assert!(a.contains(&"--ssl-verify-server-cert".to_string()), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--skip-ssl-verify-server-cert"));
+        c.version = v(10, 11, 7);
         refused(c.my_args(), "checks the server certificate");
+        c.recorded = TlsState::Off;
+        assert!(
+            c.my_args()
+                .unwrap()
+                .contains(&"--skip-ssl-verify-server-cert".to_string())
+        );
     }
 
     #[test]

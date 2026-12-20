@@ -153,6 +153,8 @@ jobs:
         run: bash scripts/release-smoke.sh deb packages/*.deb ubuntu:24.04
       - name: AppImage starts and stays up in a clean ubuntu:24.04 container (desktop libraries only)
         run: bash scripts/release-smoke.sh appimage packages/*.AppImage 20 ubuntu:24.04
+      - name: AppImage mounts through FUSE and stays up (no extract-and-run, fuse3 container)
+        run: bash scripts/release-smoke.sh appimage-fuse packages/*.AppImage 20 ubuntu:24.04
 
   # Windows: src-tauri/tauri.windows.conf.json, merged into tauri.conf.json by the Tauri CLI,
   # makes an NSIS installer only (per user, x64, WebView2 by the downloaded bootstrapper).

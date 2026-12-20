@@ -388,7 +388,8 @@ struct Inner {
     folders: Vec<PathBuf>,
     /// `--version` read by a probe that answered: what it said (None: not a tool we know).
     cache: HashMap<CacheKey, Option<(ToolKind, Flavor, Version)>>,
-    last: Vec<DumpTool>,
+    /// The tools of the last full scan; None before the first one.
+    last: Option<Vec<DumpTool>>,
 }
 
 /// The "Backup tools" state of the app: the folders the user added (kept in
@@ -489,7 +490,7 @@ impl ToolRegistry {
         p: Platform,
         root: &Path,
         path_var: Option<&OsStr>,
-        env: &dyn Fn(&str) -> Option<String>,
+        env: &(dyn Fn(&str) -> Option<String> + Sync),
         probe: P,
     ) -> Vec<DumpTool>
     where
@@ -511,7 +512,41 @@ impl ToolRegistry {
         })
         .await
         .unwrap_or_default();
+        let tools = self.identify(found, probe).await;
+        self.lock().last = Some(tools.clone());
+        tools
+    }
 
+    /// The tools of `dir` alone (a folder picked in the dialog, before it is added), as a
+    /// scan would list them with [`ToolSource::Folder`]. The last scan is left as it is.
+    pub async fn scan_folder<P, F>(&self, p: Platform, dir: &Path, probe: P) -> Vec<DumpTool>
+    where
+        P: Fn(PathBuf) -> F,
+        F: Future<Output = AppResult<String>>,
+    {
+        let dir = dir.to_path_buf();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            files_in(p, &dir, ToolSource::Folder, &mut seen, &mut out);
+            out
+        })
+        .await
+        .unwrap_or_default();
+        self.identify(found, probe).await
+    }
+
+    /// The tools of the last full scan, None before the first one.
+    pub fn last_scan(&self) -> Option<Vec<DumpTool>> {
+        self.lock().last.clone()
+    }
+
+    /// The version of each found file (cached), as tools; the others left out.
+    async fn identify<P, F>(&self, found: Vec<Found>, probe: P) -> Vec<DumpTool>
+    where
+        P: Fn(PathBuf) -> F,
+        F: Future<Output = AppResult<String>>,
+    {
         let mut tools = Vec::new();
         for f in found {
             let cached = self.lock().cache.get(&f.key).copied();
@@ -543,13 +578,17 @@ impl ToolRegistry {
                 source: f.source,
             });
         }
-        self.lock().last = tools.clone();
         tools
     }
 
     /// A tool of the last scan, by its id.
     pub fn find(&self, id: &str) -> Option<DumpTool> {
-        self.lock().last.iter().find(|t| t.id == id).cloned()
+        self.lock()
+            .last
+            .iter()
+            .flatten()
+            .find(|t| t.id == id)
+            .cloned()
     }
 }
 
@@ -565,32 +604,42 @@ fn find_files(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (dir, source) in candidate_dirs(p, root, folders, path_var, env) {
-        for (name, kind) in tool_names(p) {
-            let path = dir.join(name);
-            if !eligible(&path, p) {
-                continue;
-            }
-            let (Ok(canonical), Ok(meta)) =
-                (std::fs::canonicalize(&path), std::fs::metadata(&path))
-            else {
-                continue;
-            };
-            if !seen.insert(canonical.clone()) {
-                continue;
-            }
-            out.push(Found {
-                path,
-                kind: *kind,
-                source,
-                key: CacheKey {
-                    canonical,
-                    size: meta.len(),
-                    modified: meta.modified().ok(),
-                },
-            });
-        }
+        files_in(p, &dir, source, &mut seen, &mut out);
     }
     out
+}
+
+/// The eligible tool files of one folder not in `seen` yet. Blocking.
+fn files_in(
+    p: Platform,
+    dir: &Path,
+    source: ToolSource,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<Found>,
+) {
+    for (name, kind) in tool_names(p) {
+        let path = dir.join(name);
+        if !eligible(&path, p) {
+            continue;
+        }
+        let (Ok(canonical), Ok(meta)) = (std::fs::canonicalize(&path), std::fs::metadata(&path))
+        else {
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        out.push(Found {
+            path,
+            kind: *kind,
+            source,
+            key: CacheKey {
+                canonical,
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            },
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -609,7 +658,8 @@ pub enum Choice {
     Missing(MissingTool),
 }
 
-fn tool_version(t: &DumpTool) -> Option<Version> {
+/// A tool's version as a number (its `version` text).
+pub fn tool_version(t: &DumpTool) -> Option<Version> {
     leading_version(&t.version)
 }
 
@@ -1140,6 +1190,34 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    /// A picked folder is looked at alone (the last scan is untouched); `last_scan` is None
+    /// until a full scan ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_folder_looks_at_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picked = tmp.path().join("picked");
+        fake_tool(&picked.join("pg_dump"), "pg_dump (PostgreSQL) 17.1");
+        fake_tool(&picked.join("mysqldump"), "not a dump tool");
+        let reg = registry(tmp.path());
+        assert!(reg.last_scan().is_none());
+        let found = reg
+            .scan_folder(Platform::Linux, &picked, read_probe)
+            .await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].kind, found[0].source, found[0].version.as_str()),
+            (ToolKind::PgDump, ToolSource::Folder, "17.1")
+        );
+        assert!(reg.last_scan().is_none() && reg.find(&found[0].id).is_none());
+        let root = tmp.path().join("root");
+        let tools = reg
+            .scan(Platform::Linux, &root, None, &no_env, read_probe)
+            .await;
+        assert!(tools.is_empty());
+        assert_eq!(reg.last_scan(), Some(vec![]));
     }
 
     #[cfg(unix)]

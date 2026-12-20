@@ -16,6 +16,9 @@ Design: [`docs/superpowers/specs/2026-10-16-tablemax-design.md`](docs/superpower
   sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
     libssl-dev libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
   ```
+  `libfuse2t64` (`libfuse2` avant Ubuntu 24.04) sert aussi à construire l'AppImage
+  (`pnpm build:app`) : les outils linuxdeploy épinglés sont eux-mêmes des AppImage. Pour la
+  construction seulement ; lancer l'AppImage terminée demande `fuse3` ou `fuse`, pas libfuse2.
 - Node 22 (22.22 or newer), pnpm 10 (`npm install -g pnpm@10`; CI uses 10, and the pnpm settings live in `pnpm-workspace.yaml`, which pnpm 11 and later read too), Rust ≥ 1.96 (via [rustup](https://rustup.rs),
   puis `rustup update stable`), Docker avec `docker compose` v2,
   [`gh`](https://github.com/cli/cli#installation), Claude Code (`claude`).
@@ -162,6 +165,9 @@ entier : `/plan-to-issues docs/superpowers/plans/<plan>.md --dry-run`, puis sans
   sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
     libssl-dev libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
   ```
+  `libfuse2t64` (`libfuse2` before Ubuntu 24.04) is also needed to build the AppImage
+  (`pnpm build:app`): the pinned linuxdeploy tools are AppImages themselves. Building only;
+  running the finished AppImage needs `fuse3` or `fuse`, not libfuse2.
 - Node 22 (22.22 or newer), pnpm 10 (`npm install -g pnpm@10`; CI uses 10, and the pnpm settings live in `pnpm-workspace.yaml`, which pnpm 11 and later read too), Rust ≥ 1.96 (via [rustup](https://rustup.rs),
   then `rustup update stable`), Docker with `docker compose` v2,
   [`gh`](https://github.com/cli/cli#installation), Claude Code (`claude`).
