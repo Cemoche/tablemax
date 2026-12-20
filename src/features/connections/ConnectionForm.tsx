@@ -80,6 +80,11 @@ interface Props {
    */
   onConnect: (cfg: ConnectionConfig, password: string | null, sshSecret: string | null) => void | Promise<void>;
   /**
+   * Cancel of a running Connect (#608), once the connection is saved: the attempt
+   * `onConnect` started for `connectionId` stops. Before that, the form ends its own Save.
+   */
+  onCancelConnect?: (connectionId: string) => void;
+  /**
    * The form's connection settings or typed secrets changed, or a Test / Save / Connect
    * started: a message about an earlier attempt that the form does not own (the app's
    * connect error above it) is stale (#597).
@@ -145,11 +150,12 @@ const NOTICE_TONE = { ok: "text-success", warn: "text-warning", error: "text-dan
 const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
 /**
- * Password storages: a Redis server often has no password, and so does ClickHouse's
- * `default` user, so "none" is one of theirs.
+ * Password storages, the same for every engine: a Redis server often has no password, and
+ * so does ClickHouse's `default` user, a PostgreSQL role under `trust` or a MySQL account
+ * created without one (#608): "No password" is offered to all, and the password prompt
+ * offers it too.
  */
-const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
-const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
+const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
 /**
  * What the SSL mode line says itself, in or under its field: not repeated after a pasted URL
  * (the verify-full a URL without sslmode gets is the mode on show, #588).
@@ -180,6 +186,7 @@ export function ConnectionForm({
   connection,
   draft,
   onConnect,
+  onCancelConnect,
   onSaved,
   onDeleted,
   onClose,
@@ -422,6 +429,17 @@ export function ConnectionForm({
       },
       canLower: (mode, job) => job.action === "test" && lowersSsl(mode, job.config),
       provideCa: () => setCaFocus((n) => n + 1),
+      // "No password" in the password prompt (#608): Password storage becomes None in the
+      // draft (saved by this Save, or by Save / Connect after a Test), as if picked in the
+      // form; the Test under way follows it (`testKey` first, as for a lowered TLS mode).
+      noPassword: async (_s, job): Promise<FormJob> => {
+        const next: ConnectionConfig = { ...cfg, passwordMode: "none" };
+        if (job.action === "test") testKey.current = connectionKey(next);
+        setCfg(next);
+        setPassword("");
+        staleRef.current?.();
+        return { ...job, config: { ...job.config, passwordMode: "none" as const } };
+      },
     },
   );
   // After the prompt is gone (its focus restore runs first, in its unmount).
@@ -509,14 +527,26 @@ export function ConnectionForm({
     return run("save", key, saveFlow);
   };
 
+  /** The running Connect was cancelled: a Save that ends after the click connects nothing. */
+  const connectCancelled = useRef(false);
   const onConnectClick = async () => {
     if (blocked) return say("error", blocked);
     if (hostProblem) return hostField.current?.focus();
     if (!cfg.name.trim()) return say("error", strings.form.nameRequired, nameKey(cfg.name));
+    connectCancelled.current = false;
     await run("connect", key, async () => {
       const done = await saveFlow();
-      if (done) await onConnect(done.saved, done.password, done.sshSecret);
+      if (done && !connectCancelled.current) await onConnect(done.saved, done.password, done.sshSecret);
     });
+  };
+  /**
+   * Cancel of a running Connect (#608): its Save's flow ends (a prompt included), and the
+   * connection's open, once it started, stops in the backend. The form is free at once.
+   */
+  const cancelConnect = () => {
+    connectCancelled.current = true;
+    flow.abort();
+    if (cfg.id) onCancelConnect?.(cfg.id);
   };
 
   const onDelete = () =>
@@ -935,7 +965,7 @@ export function ConnectionForm({
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
-                  {(isRedis || isClickHouse ? NO_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
+                  {PASSWORD_MODES.map((m) => (
                     <option key={m} value={m}>
                       {strings.passwordMode[m]}
                     </option>
@@ -1005,6 +1035,11 @@ export function ConnectionForm({
           {busy === "test" && (
             <button type="button" className={buttonClass} onClick={flow.abort}>
               {strings.form.cancelTest}
+            </button>
+          )}
+          {busy === "connect" && (
+            <button type="button" className={buttonClass} onClick={cancelConnect}>
+              {strings.form.cancelConnect}
             </button>
           )}
           <button type="button" className={buttonClass} disabled={busy !== null} onClick={onTest}>

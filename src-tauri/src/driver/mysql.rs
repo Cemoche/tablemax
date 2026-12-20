@@ -659,15 +659,20 @@ fn login_refusal(e: &MyError) -> Option<AppError> {
              support"
                 .to_string()
         }
-        // Only the authentication steps raise it (e.g. a second change of plugin).
+        // Only the authentication steps raise it (e.g. a second change of plugin). MariaDB's
+        // `VIA ed25519 OR mysql_native_password` switches a second time on a wrong ed25519
+        // password too: it stays `Auth`, where another password can help (#608).
         MyError::Driver(DriverError::UnexpectedPacket { .. }) => {
-            "unexpected reply from the server during authentication (TableMax follows one \
-             change of authentication method, not more)"
-                .to_string()
+            return Some(AppError::new(
+                ErrorKind::Auth,
+                "unexpected reply from the server during authentication (TableMax follows one \
+                 change of authentication method, not more)",
+            ));
         }
         _ => return None,
     };
-    Some(AppError::new(ErrorKind::Auth, message))
+    // Not `Auth`: another password cannot get past it (#608).
+    Some(AppError::new(ErrorKind::AuthUnsupported, message))
 }
 
 /// A plugin name as the servers name them (`dialog`, `auth_gssapi_client`).
@@ -6512,7 +6517,7 @@ mod tests {
         let named = refusal(DriverError::UnknownAuthPlugin {
             name: "auth_gssapi_client".into(),
         });
-        assert_eq!(named.kind, ErrorKind::Auth);
+        assert_eq!(named.kind, ErrorKind::AuthUnsupported);
         assert!(
             named.message.contains("asks for auth_gssapi_client authentication"),
             "{}",
@@ -6524,7 +6529,14 @@ mod tests {
             assert!(e.message.contains("an unknown authentication method"), "{name:?}");
             assert!(name.is_empty() || !e.message.contains(name), "{name:?}");
         }
-        assert_eq!(refusal(DriverError::CleartextPluginDisabled).kind, ErrorKind::Auth);
+        // Not a wrong password: no password prompt can help (#608).
+        for e in [
+            DriverError::CleartextPluginDisabled,
+            DriverError::MysqlOldPasswordDisabled,
+            DriverError::UnknownAuthPlugin { name: "dialog".into() },
+        ] {
+            assert_eq!(refusal(e).kind, ErrorKind::AuthUnsupported);
+        }
         assert!(login_refusal(&MyError::Driver(DriverError::ConnectionClosed)).is_none());
     }
 

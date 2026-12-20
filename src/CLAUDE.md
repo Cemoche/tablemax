@@ -7,7 +7,7 @@ connections column, tooltips), `backup` (the Back Up Database window `BackupDial
 `WorkspaceView` on `useChrome().requestBackup(workspaceId)` when the workspace's connection can
 back up; `backupForm.ts`: the form, what is hidden or off and why, the request;
 `backupPrefs.ts`: the choices remembered per connection, never the tables; the command, the
-tool and the file are the backend's: the page sends no path), `connections`, `editor`, `grid`, `palette` (Open anything),
+tool and the file are the backend's: the page sends no path), `connections`, `diagram` (the ER diagram tab, plan `2026-12-08-tablemax-er-diagrams-01.md`: `useSchemaGraph` reads the schema on a dedicated session, `model.ts` / `useDiagramModel.ts` build the model in slices, `layout.ts` runs in a Web Worker (`layout.worker.ts`, `runLayout.ts`), `scene.ts` / `draw.ts` / `canvasSurface.ts` draw one canvas with no React update per frame, `DiagramCanvas.tsx` is the interactive area and its keys (`spatialNav.ts`), `DiagramPanel.tsx` the Tables panel, `find.ts` find and neighbours, `svg.ts` / `png.ts` / `ExportMenu.tsx` the export; per-tab state in `stores/diagramGraphs.ts` and `stores/diagramViews.ts`, positions in `stores/diagramLayouts.ts`; names are data: text nodes, never markup), `editor`, `grid`, `palette` (Open anything),
 `safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
 warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
 calls the `update_*` commands and shows the release notes as plain text, never as markup or a

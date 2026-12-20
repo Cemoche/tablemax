@@ -121,6 +121,18 @@ pub async fn workspace_open(
         .await
 }
 
+/// Cancels the calling window's opens of `connection_id` in flight (Cancel of a Connect,
+/// #608): each ends with `Cancelled` and leaves nothing open. Never another window's.
+#[tauri::command]
+pub async fn workspace_open_cancel(
+    window: tauri::Window,
+    state: State<'_, SessionManager>,
+    connection_id: String,
+) -> AppResult<()> {
+    state.cancel_open(window.label(), &connection_id);
+    Ok(())
+}
+
 /// Concrete host aliases of `~/.ssh/config` (suggestions for the SSH host field).
 #[tauri::command]
 pub async fn ssh_hosts_list(state: State<'_, SessionManager>) -> AppResult<Vec<String>> {
