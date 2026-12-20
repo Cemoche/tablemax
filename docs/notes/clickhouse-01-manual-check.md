@@ -185,7 +185,7 @@ Edit **Demo · ClickHouse**: tag `prod`, safe mode on (Confirm all queries off).
 | [ ] | `select * from remote('127.0.0.1', tablemax_demo.countries)` and `select x as distinct from newfn()` | Both ask (a table function and an unknown function in a table position are treated as writes) | `clickhouse_safety_fuzz.rs`, #624 |
 | [ ] | `select 1 settings max_threads = 0` | Asks (a lifted limit) | #624 |
 | [ ] | `SET max_threads = 2`: confirm | It runs | `a_set_in_a_sql_tab_asks_for_every_later_statement` (#982) |
-| [ ] | Then `select 1` in the SAME tab | Asks for confirmation (only once #982 is merged; before it, runs without asking: note which build you tested) | same |
+| [ ] | Then `select 1` in the SAME tab | Asks for confirmation (#982: after a `SET` every later statement of the tab is a write for safe mode) | same |
 | [ ] | The same `select 1` in a NEW SQL tab | Runs with no confirmation | same |
 | [ ] | Turn **Confirm all queries** on | Every statement asks | existing UI |
 | [ ] | Tag the connection back to `dev` | Writes run with no confirmation | existing UI |
