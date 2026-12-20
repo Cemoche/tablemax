@@ -62,6 +62,33 @@ pub async fn is_this_process(
         .map_err(io::Error::other)?
 }
 
+/// Whether the other end of a loopback connection (accepted from `peer` on the listener
+/// `local`) is a socket that process `pid` holds: a process this one started and has not
+/// reaped yet (a backup's dump tool, #316), so `pid` names it and no other.
+///
+/// - Linux: the connection's socket is found by its two addresses in this process's view
+///   of the TCP table (`/proc/self/net/tcp`, its inode), then looked for among `pid`'s
+///   descriptors (`/proc/<pid>/fd`, readable for a process of the same user that is not
+///   set-uid; Yama's `ptrace_scope` restricts attaching, not this read).
+/// - macOS: `pid`'s descriptors are listed (`proc_pidinfo`, `PROC_PIDLISTFDS`) and each
+///   socket asked for its TCP addresses (`proc_pidfdinfo`, `PROC_PIDFDSOCKETINFO`).
+/// - Windows: the owner of the peer socket in the system's TCP table (as
+///   [`is_this_process`]) compared with `pid`.
+/// - Elsewhere: an error, and the callers fail closed.
+///
+/// `Ok(false)`: not `pid`'s, gone, or `pid` has ended. An error: `pid`'s sockets could not
+/// be read at all, and the caller fails closed. IPv4 only (the listeners bind `127.0.0.1`).
+pub async fn is_process(peer: SocketAddr, local: SocketAddr, pid: u32) -> io::Result<bool> {
+    #[cfg(test)]
+    if tests::LISTING_FAILS_FOR.load(std::sync::atomic::Ordering::SeqCst) == local.port() {
+        return Err(io::Error::other("the listing was made to fail (test)"));
+    }
+    let ends = Ends { peer, local };
+    tokio::task::spawn_blocking(move || of_pid::holds_peer(ends, pid))
+        .await
+        .map_err(io::Error::other)?
+}
+
 /// The two addresses of an accepted connection, as its accepting side sees them.
 #[derive(Clone, Copy)]
 struct Ends {
@@ -141,6 +168,11 @@ mod imp {
     }
 
     pub fn holds_peer(ends: Ends) -> io::Result<bool> {
+        Ok(owner(ends)? == Some(std::process::id()))
+    }
+
+    /// The process that owns the peer socket of `ends` (`None`: no such connection).
+    pub fn owner(ends: Ends) -> io::Result<Option<u32>> {
         // The table is made of 32-bit fields; it grows between the call that says its
         // size and the one that fills it, so the call is repeated a few times.
         let mut table: Vec<u32> = Vec::new();
@@ -158,9 +190,7 @@ mod imp {
                 GetExtendedTcpTable(buffer, &mut size, 0, AF_INET, OWNER_PID_CONNECTIONS, 0)
             };
             match code {
-                NO_ERROR => {
-                    return Ok(owner_in_table(&table, ends) == Some(std::process::id()));
-                }
+                NO_ERROR => return Ok(owner_in_table(&table, ends)),
                 ERROR_INSUFFICIENT_BUFFER => {
                     table = vec![0; (size as usize).div_ceil(4)];
                     size = (table.len() * 4) as u32;
@@ -199,6 +229,189 @@ mod imp {
             "this system cannot tell which process a loopback connection comes from",
         )
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod of_pid {
+    use std::io;
+
+    use super::{Ends, inode_in_tcp_table};
+
+    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
+        let table = std::fs::read_to_string("/proc/self/net/tcp")?;
+        // The peer's own socket: its local address is the accepted connection's peer.
+        let Some(inode) = inode_in_tcp_table(&table, ends)? else {
+            // Not in the table any more: the connection is gone.
+            return Ok(false);
+        };
+        let wanted = format!("socket:[{inode}]");
+        let descriptors = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            Ok(d) => d,
+            // The process has ended (and was reaped): it holds nothing.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for entry in descriptors {
+            // A descriptor closed meanwhile: not the one.
+            let Ok(entry) = entry else { continue };
+            if std::fs::read_link(entry.path()).is_ok_and(|l| l.as_os_str() == wanted.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod of_pid {
+    use std::ffi::c_void;
+    use std::io;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::Ends;
+
+    /// `PROC_PIDFDSOCKETINFO` of `<sys/proc_info.h>` (not in the libc crate).
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    /// `soi_kind` of a TCP socket (`SOCKINFO_TCP`).
+    const SOCKINFO_TCP: i32 = 2;
+    /// Offsets in a `struct socket_fdinfo` (XNU `<sys/proc_info.h>`): `pfi` is a
+    /// `proc_fileinfo` (24 bytes), `psi` a `socket_info` after it, whose `vinfo_stat` takes
+    /// 136 bytes; `soi_family` at 160 and `soi_kind` at 232 of it, `soi_proto` at 240,
+    /// whose `pri_tcp.tcpsi_ini` (`in_sockinfo`) has `insi_fport`, `insi_lport` (ports in
+    /// network order in an `int`), then at 32 `insi_faddr` and at 48 `insi_laddr` (an
+    /// `in4in6_addr`: 12 bytes of padding, then the IPv4 address).
+    const FAMILY: usize = 24 + 160;
+    const KIND: usize = 24 + 232;
+    const PROTO: usize = 24 + 240;
+    const FPORT: usize = PROTO;
+    const LPORT: usize = PROTO + 4;
+    const FADDR4: usize = PROTO + 32 + 12;
+    const LADDR4: usize = PROTO + 48 + 12;
+    /// Larger than any `socket_fdinfo` (about 800 bytes): the call refuses a buffer
+    /// smaller than the structure, and says how much it wrote.
+    const BUFFER: usize = 2048;
+
+    fn int_at(b: &[u8], at: usize) -> i32 {
+        i32::from_ne_bytes(b[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    fn v4_at(b: &[u8], at: usize, port_at: usize) -> SocketAddr {
+        let ip = Ipv4Addr::new(b[at], b[at + 1], b[at + 2], b[at + 3]);
+        SocketAddr::from((ip, u16::from_be(int_at(b, port_at) as u16)))
+    }
+
+    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
+        let pid = libc::c_int::try_from(pid).map_err(io::Error::other)?;
+        let entry = std::mem::size_of::<libc::proc_fdinfo>();
+        // SAFETY: a null buffer of size 0 only asks for the size the list needs.
+        let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return ended_or_error();
+        }
+        // Room for descriptors opened since.
+        let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; needed as usize / entry + 32];
+        let size = libc::c_int::try_from(std::mem::size_of_val(fds.as_slice())).map_err(io::Error::other)?;
+        // SAFETY: `fds` holds `size` bytes of `proc_fdinfo`; the call writes at most that.
+        let wrote = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast::<c_void>(), size)
+        };
+        if wrote <= 0 {
+            return ended_or_error();
+        }
+        fds.truncate(wrote as usize / entry);
+        // u64 for the structure's alignment.
+        let mut buffer = vec![0u64; BUFFER / 8];
+        for fd in fds.iter().filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32) {
+            // SAFETY: `buffer` holds BUFFER bytes; the call writes at most that many.
+            let got = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    BUFFER as libc::c_int,
+                )
+            };
+            // A descriptor closed meanwhile, or a structure shorter than what is read.
+            if got <= 0 || (got as usize) < LADDR4 + 4 {
+                continue;
+            }
+            // SAFETY: plain bytes of the u64 buffer, `got` of them written by the call.
+            let b = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), got as usize) };
+            if int_at(b, KIND) != SOCKINFO_TCP || int_at(b, FAMILY) != libc::AF_INET {
+                continue;
+            }
+            if v4_at(b, LADDR4, LPORT) == ends.peer && v4_at(b, FADDR4, FPORT) == ends.local {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A failed listing: the process has ended (`ESRCH`: it holds nothing), or an error
+    /// (refused…), read right after the call.
+    fn ended_or_error() -> io::Result<bool> {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        Err(e)
+    }
+}
+
+#[cfg(windows)]
+mod of_pid {
+    use std::io;
+
+    use super::Ends;
+
+    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
+        Ok(super::imp::owner(ends)? == Some(pid))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+mod of_pid {
+    use std::io;
+
+    use super::Ends;
+
+    pub fn holds_peer(_: Ends, _: u32) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this system cannot tell which process a loopback connection comes from",
+        ))
+    }
+}
+
+/// The inode of the socket whose local address is `ends.peer` and whose remote address is
+/// `ends.local`, in a Linux `/proc/net/tcp` table: a header line, then one line per socket
+/// (`sl local_address rem_address st … uid timeout inode …`), each address `IIIIIIII:PPPP`
+/// in hex, the IPv4 address as the kernel holds it (network order, read as a native
+/// integer), the port in host order. `Ok(None)`: no such socket. An IPv6 pair cannot be
+/// in this table: an error.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn inode_in_tcp_table(table: &str, ends: Ends) -> io::Result<Option<u64>> {
+    let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (ends.peer, ends.local) else {
+        return Err(io::Error::other("only IPv4 loopback connections can be checked"));
+    };
+    let parse = |field: &str| -> Option<std::net::SocketAddrV4> {
+        let (ip, port) = field.split_once(':')?;
+        let ip = u32::from_str_radix(ip, 16).ok()?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        Some(std::net::SocketAddrV4::new(ip.to_ne_bytes().into(), port))
+    };
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(l), Some(r), Some(inode)) = (fields.get(1), fields.get(2), fields.get(9)) else {
+            continue;
+        };
+        if parse(l) == Some(peer) && parse(r) == Some(local) {
+            // 0: a socket no descriptor holds any more (closing).
+            return Ok(inode.parse::<u64>().ok().filter(|i| *i != 0));
+        }
+    }
+    Ok(None)
 }
 
 /// The process that owns the connection whose local address is `ends.peer` and whose
@@ -324,7 +537,27 @@ pub(crate) mod foreign {
     /// How much of each of the child's outputs a failure shows.
     const SHOWN: usize = 4096;
 
+    /// Starts another process that connects to `addr`, sends `send` and reads until the
+    /// connection closes (or 10 s); [`finish`] gives what it received. Its pid is known
+    /// before it connects.
+    pub fn spawn_connect(addr: SocketAddr, send: &[u8]) -> std::process::Child {
+        command(addr, send, false)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// What a process of [`spawn_connect`] received (`None`: it could not connect).
+    pub fn finish(child: std::process::Child) -> Option<Vec<u8>> {
+        report(child.wait_with_output().unwrap())
+    }
+
     fn run(addr: SocketAddr, send: &[u8], reset: bool) -> Option<Vec<u8>> {
+        report(command(addr, send, reset).output().unwrap())
+    }
+
+    fn command(addr: SocketAddr, send: &[u8], reset: bool) -> std::process::Command {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
             .args([
@@ -338,7 +571,10 @@ pub(crate) mod foreign {
         if reset {
             child.env(RESET, "1");
         }
-        let out = child.output().unwrap();
+        child
+    }
+
+    fn report(out: std::process::Output) -> Option<Vec<u8>> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         // The child runs with `--nocapture`: its panic message is on its stderr.
         assert!(
@@ -523,6 +759,67 @@ pub(crate) mod tests {
         assert!(!ours(&listener, &accepted, peer).await);
         drop(accepted);
         assert_eq!(child.await.unwrap(), Some(Vec::new()));
+    }
+
+    /// `is_process` for a connection `listener` accepted from `peer`.
+    async fn of(listener: &TcpListener, peer: SocketAddr, pid: u32) -> bool {
+        is_process(peer, listener.local_addr().unwrap(), pid)
+            .await
+            .unwrap()
+    }
+
+    /// #316: the socket of a process this one started is told apart from this process's
+    /// and from a third process's.
+    #[tokio::test]
+    async fn a_socket_of_a_started_process_is_told_by_its_pid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tool = foreign::spawn_connect(addr, b"");
+        let (from_tool, tool_peer) = listener.accept().await.unwrap();
+        assert!(of(&listener, tool_peer, tool.id()).await, "the started process's own");
+        assert!(!ours(&listener, &from_tool, tool_peer).await, "not this process's");
+        assert!(!of(&listener, tool_peer, std::process::id()).await);
+        // Another process: not the started one's.
+        let other = foreign::spawn_connect(addr, b"");
+        let (from_other, other_peer) = listener.accept().await.unwrap();
+        assert!(!of(&listener, other_peer, tool.id()).await);
+        assert!(of(&listener, other_peer, other.id()).await);
+        // A connection of this process: not the started one's, but this one's.
+        let own = TcpStream::connect(addr).await.unwrap();
+        let (_from_own, own_peer) = listener.accept().await.unwrap();
+        assert!(!of(&listener, own_peer, tool.id()).await);
+        assert!(of(&listener, own_peer, std::process::id()).await);
+        drop((from_tool, from_other, own));
+        let tool_pid = tool.id();
+        assert_eq!(foreign::finish(tool), Some(Vec::new()));
+        assert_eq!(foreign::finish(other), Some(Vec::new()));
+        // Ended and reaped: it holds nothing (and is not an error).
+        assert!(!of(&listener, tool_peer, tool_pid).await);
+    }
+
+    /// The Linux table as `/proc/net/tcp` prints it (little-endian host): the socket whose
+    /// local address is the peer and whose remote is the listener, not the reverse row.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn the_tcp_table_gives_the_inode_of_the_peer_socket() {
+        let ends = Ends {
+            peer: "127.0.0.1:50123".parse().unwrap(),
+            local: "127.0.0.1:40001".parse().unwrap(),
+        };
+        // 50123 = C3CB, 40001 = 9C41.
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:9C41 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n\
+   1: 0100007F:9C41 0100007F:C3CB 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0 20 4 30 10 -1\n\
+   2: 0100007F:C3CB 0100007F:9C41 01 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 20 4 30 10 -1\n";
+        assert_eq!(inode_in_tcp_table(table, ends).unwrap(), Some(333));
+        let gone = table.replace(" 333 ", " 0 ");
+        assert_eq!(inode_in_tcp_table(&gone, ends).unwrap(), None);
+        assert_eq!(inode_in_tcp_table(&table.lines().take(2).collect::<Vec<_>>().join("\n"), ends).unwrap(), None);
+        let v6 = Ends {
+            peer: "[::1]:50123".parse().unwrap(),
+            local: "[::1]:40001".parse().unwrap(),
+        };
+        assert!(inode_in_tcp_table(table, v6).is_err());
     }
 
     /// A connection reset before anyone looked at it (its addresses can no longer be

@@ -488,6 +488,228 @@ async fn relay_one(
     }
 }
 
+/// Connections of its tool a [`ToolRelay`] forwards at the same time: `pg_dump`,
+/// `mysqldump` and `mariadb-dump` hold one (libpq's `sslmode=prefer` retry comes after the
+/// first ended). More are dropped.
+pub const TOOL_CONNECTIONS: usize = 4;
+
+/// What the tool is told when its connection was refused because it did not come from its
+/// own process (a wrapper that starts the real tool as another process).
+pub const NOT_THE_TOOL: &str = "the connection to this app's local relay did not come from \
+     the backup tool's own process, so it was refused (a wrapper that starts the tool as \
+     another process cannot be used through SSH)";
+
+/// What a [`ToolRelay`] saw, for the job's error when its tool fails.
+#[derive(Default)]
+struct ToolSeen {
+    failure: Option<AppError>,
+    served: u32,
+    refused: u32,
+}
+
+/// A loopback relay for an external program this process started (a backup's dump tool,
+/// #316), forwarding its connections to `route`'s server through the workspace's SSH
+/// tunnel.
+///
+/// The rules of the module docs, with one difference: the connection must come from the
+/// TOOL's process, not from this one ([`peer::is_process`] with the tool's pid). So:
+///
+/// - **Bound before the tool starts, accepting nothing until [`ToolRelay::serve`]** names
+///   the started tool's pid: a connection that comes earlier waits in the queue and is
+///   checked like any other.
+/// - **Only a connection whose other end the tool's process holds is forwarded**; any
+///   other (another program, another user, this very process) is dropped unread, and the
+///   relay keeps listening. Up to [`TOOL_CONNECTIONS`] at once.
+/// - **When the tool's sockets cannot be read, nothing more is forwarded** (fail closed):
+///   the reason is kept for the job's error, the port stays held, whatever connects is
+///   closed.
+/// - **It lives as long as the tool**: the job drops it as soon as the tool has exited;
+///   dropping it closes the listener and ends every forwarded connection.
+/// - Bound without `SO_REUSEADDR` (`TcpSocket`), like the others.
+///
+/// What it does not cover is said in `src-tauri/CLAUDE.md` ("Loopback listeners") and in
+/// `backup::job`: the port is open for the whole dump (not a few seconds), and the check
+/// names the tool's process, so whoever can act inside that process (its own user can
+/// debug it) can use the relay.
+pub struct ToolRelay {
+    local_addr: SocketAddr,
+    seen: Arc<Mutex<ToolSeen>>,
+    pid: Option<oneshot::Sender<u32>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ToolRelay {
+    /// Listens on a free loopback port for the tool about to start.
+    pub async fn open(route: &Route) -> AppResult<ToolRelay> {
+        let io_err = |e: std::io::Error| {
+            AppError::new(ErrorKind::Io, format!("cannot listen for the relay: {e}"))
+        };
+        // Not `TcpListener::bind`: it sets SO_REUSEADDR.
+        let socket = TcpSocket::new_v4().map_err(io_err)?;
+        socket
+            .bind((Ipv4Addr::LOCALHOST, 0).into())
+            .map_err(io_err)?;
+        let listener = socket.listen(BACKLOG).map_err(io_err)?;
+        let local_addr = listener.local_addr().map_err(io_err)?;
+        let seen = Arc::new(Mutex::new(ToolSeen::default()));
+        let (pid, pid_rx) = oneshot::channel();
+        let task = tokio::spawn(relay_tool(
+            listener,
+            local_addr,
+            route.clone(),
+            seen.clone(),
+            pid_rx,
+        ));
+        Ok(ToolRelay {
+            local_addr,
+            seen,
+            pid: Some(pid),
+            task,
+        })
+    }
+
+    /// Where the tool connects (`127.0.0.1:<port>`).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Starts serving the connections of process `pid` (the started tool, not reaped
+    /// before this relay is dropped). Once only; later calls do nothing.
+    pub fn serve(&mut self, pid: u32) {
+        if let Some(tx) = self.pid.take() {
+            let _ = tx.send(pid);
+        }
+    }
+
+    /// Why the tool's connection did not work, if the relay knows: the server could not be
+    /// reached through the tunnel, the forwarding failed, the connections could not be
+    /// checked or accepted, or only connections of other processes came ([`NOT_THE_TOOL`]).
+    pub fn failure(&self) -> Option<AppError> {
+        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = seen.failure.take() {
+            return Some(e);
+        }
+        (seen.served == 0 && seen.refused > 0)
+            .then(|| AppError::new(ErrorKind::Connection, NOT_THE_TOOL))
+    }
+}
+
+impl Drop for ToolRelay {
+    /// The listener and every forwarded connection end with the task.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn note(seen: &Mutex<ToolSeen>, f: impl FnOnce(&mut ToolSeen)) {
+    f(&mut seen.lock().unwrap_or_else(|p| p.into_inner()));
+}
+
+async fn relay_tool(
+    listener: TcpListener,
+    local: SocketAddr,
+    route: Route,
+    seen: Arc<Mutex<ToolSeen>>,
+    pid: oneshot::Receiver<u32>,
+) {
+    // Never fires: the port is held until the relay is dropped (the task aborted).
+    let (_held, never) = oneshot::channel::<()>();
+    // Nothing is accepted before the tool's pid is known.
+    let Ok(pid) = pid.await else {
+        return hold(listener, never).await;
+    };
+    let mut forwards = tokio::task::JoinSet::new();
+    let mut retry = AcceptRetry::default();
+    loop {
+        while forwards.try_join_next().is_some() {}
+        let (mut sock, from) = match listener.accept().await {
+            Ok(accepted) => {
+                retry.accepted();
+                accepted
+            }
+            Err(e) => match retry.failed(&e) {
+                AcceptNext::Now => continue,
+                AcceptNext::After(wait) => {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                AcceptNext::GiveUp => {
+                    if let Some(e) = retry.reason() {
+                        let e = cannot_accept(e);
+                        note(&seen, |s| {
+                            s.failure.get_or_insert(e);
+                        });
+                    }
+                    // The connections already forwarded go on until the relay is dropped.
+                    return hold_with(listener, never, forwards).await;
+                }
+            },
+        };
+        match peer::is_process(from, local, pid).await {
+            Ok(true) if forwards.len() < TOOL_CONNECTIONS => {
+                note(&seen, |s| s.served += 1);
+                let (route, seen) = (route.clone(), seen.clone());
+                forwards.spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    let failed = match route.connect().await {
+                        Ok((mut server, _)) => forward(&mut sock, &mut server)
+                            .await
+                            .err()
+                            .map(|e| {
+                                AppError::new(
+                                    ErrorKind::Connection,
+                                    format!("the connection through this app's local relay failed: {e}"),
+                                )
+                            }),
+                        Err(e) => Some(e),
+                    };
+                    // Recorded before `sock` drops, so the tool's error comes after it.
+                    if let Some(e) = failed {
+                        note(&seen, |s| {
+                            s.failure.get_or_insert(e);
+                        });
+                    }
+                });
+            }
+            // The tool's, beyond the limit: dropped.
+            Ok(true) => {}
+            // Another process, this one, or a connection already gone: dropped unread.
+            Ok(false) => note(&seen, |s| s.refused += 1),
+            // The tool's sockets cannot be read: no connection can be told apart.
+            Err(e) => {
+                let e = AppError::new(
+                    ErrorKind::Connection,
+                    format!(
+                        "cannot check that the connection to this app's local relay comes from \
+                         the backup tool, so nothing was sent through it: {e}"
+                    ),
+                );
+                note(&seen, |s| {
+                    s.failure.get_or_insert(e);
+                });
+                drop(sock);
+                return hold_with(listener, never, forwards).await;
+            }
+        }
+    }
+}
+
+/// [`hold`], keeping the connections already forwarded going meanwhile.
+async fn hold_with(
+    listener: TcpListener,
+    never: oneshot::Receiver<()>,
+    mut forwards: tokio::task::JoinSet<()>,
+) {
+    let held = hold(listener, never);
+    tokio::pin!(held);
+    loop {
+        tokio::select! {
+            () = &mut held => return,
+            Some(_) = forwards.join_next() => {}
+        }
+    }
+}
+
 /// An `accept` failure that only says a queued connection ended before it was accepted.
 fn gone(e: &io::Error) -> bool {
     matches!(
@@ -623,6 +845,108 @@ mod tests {
 
     fn count(accepted: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
         accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits (at most 5 s) until the server read at least `bytes` through `traffic`, then a
+    /// little more, for the reply to be forwarded to the client.
+    async fn replied(traffic: &Arc<Traffic>, bytes: u64) {
+        for _ in 0..500 {
+            if traffic.totals().read >= bytes {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the server never answered through the relay");
+    }
+
+    async fn tool_relay(server: SocketAddr) -> (ToolRelay, Arc<Traffic>) {
+        let traffic = Arc::new(Traffic::default());
+        let relay = ToolRelay::open(&route(server.port(), &traffic)).await.unwrap();
+        (relay, traffic)
+    }
+
+    /// #316: the relay of a backup forwards the started tool's connection, and drops unread
+    /// those of another process and of this very process, before and after the tool's; it
+    /// accepts nothing before it knows the tool's pid, and stops listening once dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_relay_forwards_only_the_tool_s_connections() {
+        let (server, accepted) = doubling_server().await;
+        let (mut relay, traffic) = tool_relay(server).await;
+        let addr = relay.local_addr();
+        assert!(addr.ip().is_loopback());
+        // Connections that come before the tool's pid is known wait in the queue.
+        let tool = crate::peer::foreign::spawn_connect(addr, b"hello");
+        let early = tokio::spawn(foreign(addr));
+        let mut own = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(count(&accepted), 0, "nothing is served before the tool's pid");
+        relay.serve(tool.id());
+        replied(&traffic, 10).await;
+        // Then checked: only the tool's reached the server.
+        let _ = own.write_all(b"x").await;
+        assert_eq!(read_to_close(&mut own).await, b"");
+        assert_eq!(early.await.unwrap(), Some(Vec::new()));
+        // Another process, while the tool's connection is forwarded.
+        assert_eq!(foreign(addr).await, Some(Vec::new()));
+        assert_eq!(count(&accepted), 1, "only the tool's connection reached the server");
+        assert!(relay.failure().is_none());
+        drop(relay);
+        // Its forwarded connection ends with it, and nothing listens any more.
+        let got = tokio::task::spawn_blocking(move || crate::peer::foreign::finish(tool)).await.unwrap();
+        assert_eq!(got.as_deref(), Some(&b"hellohello"[..]));
+        assert!(stops_listening(addr).await);
+        assert_eq!(count(&accepted), 1);
+    }
+
+    /// The tool's sockets cannot be read: nothing is forwarded, the job is told why, the port
+    /// stays held until the relay is dropped.
+    #[tokio::test]
+    async fn tool_relay_fails_closed_when_the_tool_cannot_be_read() {
+        use crate::peer::tests::LISTING_FAILS_FOR;
+        use std::sync::atomic::Ordering::SeqCst;
+        let (server, accepted) = doubling_server().await;
+        let (mut relay, _) = tool_relay(server).await;
+        let addr = relay.local_addr();
+        LISTING_FAILS_FOR.store(addr.port(), SeqCst);
+        relay.serve(std::process::id());
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(read_to_close(&mut first).await, b"");
+        LISTING_FAILS_FOR.store(0, SeqCst);
+        let e = relay.failure().expect("the job is told why");
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(e.message.contains("comes from the backup tool"), "{}", e.message);
+        let mut late = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(read_to_close(&mut late).await, b"");
+        assert_eq!(count(&accepted), 0);
+        drop(relay);
+        assert!(stops_listening(addr).await);
+    }
+
+    /// Only connections of other processes came: the job is told the tool's own process
+    /// did not connect (a wrapper); a server the tunnel cannot reach is the route's error.
+    #[tokio::test]
+    async fn tool_relay_says_why_the_tool_got_nothing() {
+        let (server, _) = doubling_server().await;
+        let (mut relay, _) = tool_relay(server).await;
+        relay.serve(u32::MAX - 1);
+        let mut other = TcpStream::connect(relay.local_addr()).await.unwrap();
+        assert_eq!(read_to_close(&mut other).await, b"");
+        let e = relay.failure().expect("a reason");
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, NOT_THE_TOOL));
+
+        // A server nobody listens on.
+        let closed = {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let (mut relay, _) = tool_relay(closed).await;
+        relay.serve(std::process::id());
+        let mut c = TcpStream::connect(relay.local_addr()).await.unwrap();
+        assert_eq!(read_to_close(&mut c).await, b"");
+        let e = relay.failure().expect("a reason");
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert!(e.message.starts_with("cannot connect to 127.0.0.1:"), "{}", e.message);
     }
 
     #[tokio::test]

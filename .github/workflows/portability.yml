@@ -36,6 +36,9 @@ on:
       - ".github/workflows/portability.yml"
       - ".gitattributes"
       - "src-tauri/src/ssh/**"
+      # Whose socket a loopback connection is: one implementation per system (#316).
+      - "src-tauri/src/peer.rs"
+      - "src-tauri/src/relay.rs"
       - "src-tauri/src/private_fs.rs"
       - "src-tauri/src/secrets.rs"
       - "src-tauri/src/migrate.rs"
